@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0 to build a draft GitHub release with:
+# Build a GitHub release by pushing a tag like v0.1.0, pushing a branch named
+# release/v0.1.0, or running this workflow by hand with a tag. It contains:
 #   - ChoicerSplicer-<tag>-portable-x64.zip  (unzip and run, settings kept beside the exe)
 #   - Choicer Splicer_<version>_x64-setup.exe (NSIS installer)
 # ffmpeg is deliberately NOT included: the app uses the one installed on the user's PC.
@@ -8,7 +9,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: ["release/v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to publish, e.g. v0.1.0 (leave empty for a test build only)"
+        required: false
 
 permissions:
   contents: write
@@ -24,13 +30,23 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Work out the version tag
+        id: tag
+        shell: pwsh
+        run: |
+          $t = "${{ inputs.tag }}"
+          if (-not $t -and $env:GITHUB_REF_TYPE -eq "tag") { $t = $env:GITHUB_REF_NAME }
+          if (-not $t -and $env:GITHUB_REF_NAME -like "release/v*") { $t = $env:GITHUB_REF_NAME.Substring(8) }
+          $name = if ($t) { $t } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          "tag=$t" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
       - run: npm ci
       - name: Build app and installer
         run: npx tauri build
       - name: Package portable zip
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          $tag = "${{ steps.tag.outputs.name }}"
           New-Item -ItemType Directory -Force dist/portable | Out-Null
           Copy-Item target/release/choicer-splicer.exe "dist/portable/Choicer Splicer.exe"
           Set-Content dist/portable/portable.txt "Portable mode: settings are kept in the 'data' folder next to the app. Delete this file to store them in %APPDATA% instead.`r`nChoicer Splicer needs ffmpeg installed on your PC (e.g. winget install Gyan.FFmpeg). The app can install it for you on first run."
@@ -45,9 +61,19 @@ jobs:
             dist/*.zip
             dist/*-setup.exe
       - uses: softprops/action-gh-release@v2
-        if: github.ref_type == 'tag'
+        if: steps.tag.outputs.tag != ''
         with:
-          draft: true
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Choicer Splicer ${{ steps.tag.outputs.tag }}
+          prerelease: true
+          body: |
+            **Portable:** download `ChoicerSplicer-${{ steps.tag.outputs.tag }}-portable-x64.zip`, unzip it anywhere and run `Choicer Splicer.exe`. Nothing is installed; settings stay in the `data` folder beside it.
+            **Installer:** or run the `-setup.exe` to install it for your user account.
+
+            Choicer Splicer uses the ffmpeg installed on your PC and doesn't ship its own. If you don't have it, the app offers to install it for you (`winget install Gyan.FFmpeg`).
+
+            The app isn't code-signed yet, so Windows SmartScreen may say it "protected your PC". Click **More info**, then **Run anyway**.
           generate_release_notes: true
           files: |
             dist/*.zip
