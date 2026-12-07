@@ -114,6 +114,7 @@
                 <select id="backing">
                   <option value="auto">Automatic</option>
                   <option value="pack_backing">Pack backing track</option>
+                  <option value="custom">My background file (voices removed)</option>
                   <option value="source_no_centre">My video, voices removed (5.1/7.1)</option>
                   <option value="source_full">My video's full audio</option>
                   <option value="none">None</option>
@@ -131,12 +132,22 @@
               <label>Encoder (YouTube preset)
                 <select id="hw-encoder"><option value="">CPU (x264, best quality)</option></select>
               </label>
+              <label>Dip background under my lines <span id="duck-val" class="muted">10 dB</span>
+                <input id="duck" type="range" min="0" max="24" step="1" value="10" />
+              </label>
               <label>Dub volume <span id="dub-gain-val" class="muted">0 dB</span>
                 <input id="dub-gain" type="range" min="-12" max="12" step="0.5" value="0" />
               </label>
               <label>Background volume <span id="bg-gain-val" class="muted">0 dB</span>
                 <input id="bg-gain" type="range" min="-24" max="6" step="0.5" value="0" />
               </label>
+            </div>
+            <div id="custom-bg" class="hidden">
+              <div class="row">
+                <input id="custom-bg-path" type="text" readonly placeholder="Choose your voices-removed audio…" />
+                <button id="pick-custom-bg">Browse…</button>
+              </div>
+              <p class="muted small">Make it once with a free vocal remover such as Ultimate Vocal Remover, from the same clip or film you're using (or the pack's video). Choicer Splicer lines it up with the scene for you.</p>
             </div>
           </details>
         </div>

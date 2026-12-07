@@ -54,8 +54,29 @@ pub enum BackingChoice {
     /// Source audio with the dialogue (centre) channel removed. Needs 5.1 or 7.1.
     SourceNoCentre,
     SourceFull,
+    /// A background file the user made themselves (e.g. vocals removed with UVR). It is lined
+    /// up with the pack video automatically; see [`RenderRequest::custom_backing`].
+    Custom,
     None,
 }
+
+/// The user's own background file and where it sits relative to the pack video
+/// (`custom time = offset + pack time * ratio`, the same maths as the video source).
+#[derive(Debug, Clone)]
+pub struct CustomBacking {
+    pub path: PathBuf,
+    pub alignment: Alignment,
+}
+
+/// Default dip for the background under each line.
+pub const DEFAULT_DUCK_DB: f64 = 10.0;
+/// How far ahead of a line the background starts to dip, and how long it takes to come back.
+pub const DUCK_ATTACK: f64 = 0.25;
+pub const DUCK_RELEASE: f64 = 0.5;
+/// Lines closer together than this (beyond the fades) share one dip instead of bobbing up.
+pub const DUCK_HOLD: f64 = 1.0;
+/// Used for ducking when a recording's length can't be read.
+const FALLBACK_LINE_LEN: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Alignment {
@@ -93,6 +114,10 @@ pub struct RenderRequest {
     pub hw_encoder: Option<String>,
     pub dub_gain_db: f64,
     pub backing_gain_db: f64,
+    /// Lower the background by this many dB while a line plays (0 = off).
+    pub duck_db: f64,
+    /// Required for [`BackingChoice::Custom`].
+    pub custom_backing: Option<CustomBacking>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +147,8 @@ pub enum PlanError {
     NothingToRender(f64),
     #[error("the output can't be written into the game's folder or over an input file")]
     UnsafeOutput,
+    #[error("choose your background file first")]
+    MissingCustomBacking,
 }
 
 fn db(v: f64) -> String {
@@ -157,6 +184,38 @@ fn place(label_in: &str, at: f64, label_out: &str, extra: &str, g: &mut String) 
     }
 }
 
+/// Builds a `volume` expression that dips by `duck_db` while any line plays, with a short
+/// fade down before each line and a gentle return after. `spans` are output-time intervals.
+pub fn duck_expression(spans: &[(f64, f64)], duck_db: f64) -> Option<String> {
+    if duck_db <= 0.0 || spans.is_empty() {
+        return None;
+    }
+    let mut v: Vec<(f64, f64)> = spans.to_vec();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Merge lines whose fades would touch, so the background stays down between close lines.
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (a, b) in v {
+        match merged.last_mut() {
+            Some(last) if a - DUCK_ATTACK <= last.1 + DUCK_RELEASE + DUCK_HOLD => {
+                last.1 = last.1.max(b)
+            }
+            _ => merged.push((a, b)),
+        }
+    }
+    let terms: Vec<String> = merged
+        .iter()
+        .map(|(a, b)| {
+            format!(
+                "clip((t-{:.4})/{DUCK_ATTACK},0,1)*clip(({:.4}-t)/{DUCK_RELEASE},0,1)",
+                a - DUCK_ATTACK,
+                b + DUCK_RELEASE
+            )
+        })
+        .collect();
+    // The terms never overlap after merging, so their sum is a 0..1 envelope.
+    Some(format!("pow(10,-{:.3}/20*({}))", duck_db, terms.join("+")))
+}
+
 /// Downmix that drops the centre (dialogue) channel, by channel index so it works for
 /// `5.1`, `5.1(side)`, `7.1` alike. Order: FL FR FC LFE BL/SL BR/SR [SL SR].
 pub fn no_centre_pan(channels: u32) -> Option<String> {
@@ -187,7 +246,13 @@ pub fn build_plan(
             return Err(PlanError::UnsafeOutput);
         }
     }
-    if req.output == src || req.lines.iter().any(|l| l.wav == req.output) {
+    if req.output == src
+        || req.lines.iter().any(|l| l.wav == req.output)
+        || req
+            .custom_backing
+            .as_ref()
+            .is_some_and(|c| c.path == req.output)
+    {
         return Err(PlanError::UnsafeOutput);
     }
 
@@ -281,6 +346,9 @@ pub fn build_plan(
                 BackingChoice::None
             }
         }
+        BackingChoice::Custom if req.custom_backing.is_none() => {
+            return Err(PlanError::MissingCustomBacking)
+        }
         BackingChoice::PackBacking if req.pack_backing.is_none() => {
             warnings.push("This pack has no backing track; using none.".into());
             BackingChoice::None
@@ -319,11 +387,30 @@ pub fn build_plan(
             place(
                 &format!("[{idx}:a]"),
                 al.offset - cut_start,
-                "[bg]",
+                "[bgraw]",
                 &extra,
                 &mut g,
             );
-            mix.push("[bg]".into());
+        }
+        BackingChoice::Custom => {
+            let c = req.custom_backing.as_ref().unwrap();
+            args.extend(["-i".into(), c.path.to_string_lossy().into_owned()]);
+            let idx = next_input;
+            next_input += 1;
+            let c_ratio = if c.alignment.ratio > 0.0 {
+                c.alignment.ratio
+            } else {
+                1.0
+            };
+            let mut extra = format!("volume={}", db(req.backing_gain_db));
+            // Background seconds per output second is c_ratio / ratio; atempo speeds it to match.
+            let tempo = c_ratio / ratio;
+            if (tempo - 1.0).abs() > 1e-4 {
+                let _ = write!(extra, ",atempo={tempo:.6}");
+            }
+            // Output time of the file's first sample.
+            let at = al.offset - ratio * c.alignment.offset / c_ratio - cut_start;
+            place(&format!("[{idx}:a]"), at, "[bgraw]", &extra, &mut g);
         }
         BackingChoice::SourceNoCentre | BackingChoice::SourceFull => {
             let mut extra = String::new();
@@ -333,11 +420,18 @@ pub fn build_plan(
             }
             let _ = write!(extra, "volume={}", db(req.backing_gain_db));
             // Input 0 was already trimmed with -ss when cutting, so it starts at output 0.
-            place("[0:a:0]", 0.0, "[bg]", &extra, &mut g);
-            mix.push("[bg]".into());
+            place("[0:a:0]", 0.0, "[bgraw]", &extra, &mut g);
         }
         _ => {}
     }
+    let has_bg = matches!(
+        backing,
+        BackingChoice::PackBacking
+            | BackingChoice::Custom
+            | BackingChoice::SourceNoCentre
+            | BackingChoice::SourceFull
+    );
+    let mut spans: Vec<(f64, f64)> = Vec::new();
 
     // ---- Dub lines ----
     let mut placed = 0usize;
@@ -360,6 +454,8 @@ pub fn build_plan(
         if times.is_empty() {
             continue;
         }
+        let len = line.duration.unwrap_or(FALLBACK_LINE_LEN);
+        spans.extend(times.iter().map(|&t| (t, t + len)));
         args.extend(["-i".into(), line.wav.to_string_lossy().into_owned()]);
         let idx = next_input;
         next_input += 1;
@@ -387,6 +483,22 @@ pub fn build_plan(
         warnings.push(format!(
             "{unplaced} line(s) have no start time in the pack and were left out."
         ));
+    }
+
+    if has_bg {
+        match duck_expression(&spans, req.duck_db) {
+            Some(expr) => {
+                // Small frames so the volume curve moves smoothly (10 ms steps at 48 kHz).
+                let _ = writeln!(
+                    g,
+                    "[bgraw]asetnsamples=n=480:p=0,volume=volume='{expr}':eval=frame[bg];"
+                );
+            }
+            None => {
+                let _ = writeln!(g, "[bgraw]anull[bg];");
+            }
+        }
+        mix.insert(1, "[bg]".into());
     }
 
     // Dubs are mixed at full level over the backing, so loud moments can go past 0 dB.
@@ -570,6 +682,7 @@ mod tests {
             character: None,
             timestamps: ts.to_vec(),
             timing_source: Some("pack".into()),
+            duration: Some(1.5),
         }
     }
 
@@ -603,6 +716,8 @@ mod tests {
             hw_encoder: None,
             dub_gain_db: 0.0,
             backing_gain_db: 0.0,
+            duck_db: 0.0,
+            custom_backing: None,
         }
     }
 
@@ -708,6 +823,53 @@ mod tests {
         r.output = tmp.join("out.mkv");
         let e = build_plan(&r, &ff(9), Path::new("/t/g.txt"), Some(&tmp));
         assert!(matches!(e, Err(PlanError::UnsafeOutput)));
+    }
+
+    #[test]
+    fn ducking_merges_close_lines() {
+        assert!(duck_expression(&[(1.0, 2.0)], 0.0).is_none());
+        let e = duck_expression(&[(10.0, 12.0), (1.0, 2.0), (2.5, 3.0)], 10.0).unwrap();
+        // 1-2 and 2.5-3 merge; 10-12 stays separate.
+        assert_eq!(e.matches("clip((t-").count(), 2);
+        assert!(e.starts_with("pow(10,-10.000/20*("));
+        assert!(e.contains("clip((t-0.7500)/0.25,0,1)*clip((3.5000-t)/0.5,0,1)"));
+    }
+
+    #[test]
+    fn ducking_applies_to_background() {
+        let mut r = req(SourceKind::PackVideo, Preset::Archive);
+        r.duck_db = 10.0;
+        let p = build_plan(&r, &ff(9), Path::new("/t/g.txt"), None).unwrap();
+        assert!(p
+            .filter_script
+            .contains("[bgraw]asetnsamples=n=480:p=0,volume=volume='pow(10,-10.000/20*"));
+        assert!(p.filter_script.contains(":eval=frame[bg];"));
+        r.backing = BackingChoice::None;
+        let p = build_plan(&r, &ff(9), Path::new("/t/g.txt"), None).unwrap();
+        assert!(!p.filter_script.contains("[bg]"));
+    }
+
+    #[test]
+    fn custom_background_is_placed_from_its_alignment() {
+        let mut r = req(SourceKind::PackVideo, Preset::Archive);
+        r.backing = BackingChoice::Custom;
+        assert!(matches!(
+            build_plan(&r, &ff(9), Path::new("/t/g.txt"), None),
+            Err(PlanError::MissingCustomBacking)
+        ));
+        // A background made from a whole film: the scene starts 25 s into it.
+        r.custom_backing = Some(CustomBacking {
+            path: "/stems/film-novocals.flac".into(),
+            alignment: Alignment {
+                offset: 25.0,
+                ratio: 1.0,
+            },
+        });
+        let p = build_plan(&r, &ff(9), Path::new("/t/g.txt"), None).unwrap();
+        assert!(p.args.contains(&"/stems/film-novocals.flac".to_string()));
+        assert!(p.filter_script.contains("atrim=start=25.000000"));
+        assert!(!p.filter_script.contains("atempo"));
+        assert_eq!(p.backing_used, BackingChoice::Custom);
     }
 
     #[test]

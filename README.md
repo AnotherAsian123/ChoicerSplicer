@@ -23,7 +23,10 @@ The Choicer Voicer saves each dubbed line as its own WAV file and never saves a 
   | **Lossless** | x264 `-qp 0` (pixel-identical) | FLAC (lossless) | `.mkv` |
   | **YouTube** | H.264 CRF 14 (or NVENC / Quick Sync / AMF) | AAC 384k | `.mp4` |
 
-- **Removes the original voices** when your film has 5.1/7.1 audio, by dropping the centre (dialogue) channel. It uses the pack's backing track when there is one.
+- **Keeps your voice on top:**
+  - **Ducking.** The background dips (10 dB by default, adjustable or off) while each of your lines plays, with short fades in and out. Lines close together share one dip, so the music doesn't bob up and down between them.
+  - **Removes the original voices** when your film has 5.1/7.1 audio, by dropping the centre (dialogue) channel. It uses the pack's backing track when there is one.
+  - **Your own background file.** Make a voices-removed version of the scene once (for example with [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui)) and choose it under *More options → Background audio*. It can be cut from the scene, the pack video or the whole film: Choicer Splicer lines it up with the scene automatically.
 - **Lightweight**: a single small exe built with [Tauri 2](https://tauri.app). Video is never loaded into memory, and scene finding reads only the audio.
 - **Portable**: unzip and run. No installer needed.
 
@@ -71,7 +74,7 @@ splicer-cli find   "<session folder>" "D:\Films\Movie.mkv" --hint 4300
 splicer-cli render "<session folder>" out.mp4 --preset youtube --film "D:\Films\Movie.mkv"
 ```
 
-`render` also takes `--backing auto|pack|nocentre|source|none` (`none` gives your voices alone), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`.
+`render` also takes `--backing auto|pack|nocentre|source|custom|none` (`none` gives your voices alone), `--background FILE` (your own voices-removed background, lined up automatically), `--duck DB` (how far the background dips under each line, default 10, `0` to turn it off), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`.
 
 The mix runs through a gentle peak limiter (−2 dBFS ceiling, no levelling), so loud moments where a dub sits on top of the music don't clip. It never shifts timing: every line still lands on its exact sample.
 

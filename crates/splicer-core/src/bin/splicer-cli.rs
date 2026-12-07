@@ -156,6 +156,38 @@ fn main() {
             } else {
                 render::Alignment::default()
             };
+            let custom_backing = arg(&args, "--background").map(|p| {
+                let path = PathBuf::from(p);
+                let info = ffmpeg::probe(&f, &path);
+                let cancel = AtomicBool::new(false);
+                let progress =
+                    |p: f64, _: &str| eprint!("\rLining up background: {:>3.0}%   ", p * 100.0);
+                let m = align::find_scene(
+                    &f,
+                    &video,
+                    &path,
+                    &align::FindOptions {
+                        hint: None,
+                        hint_window: 300.0,
+                        source_duration: info.duration,
+                        cancel: &cancel,
+                        progress: &progress,
+                    },
+                )
+                .unwrap_or_else(|e| die(format!("couldn't line up the background file: {e}")));
+                eprintln!(
+                    "\nBackground lined up at {} (ratio {:.6})",
+                    align::timecode(m.offset),
+                    m.ratio
+                );
+                render::CustomBacking {
+                    path,
+                    alignment: render::Alignment {
+                        offset: m.offset,
+                        ratio: m.ratio,
+                    },
+                }
+            });
             let req = render::RenderRequest {
                 lines: s.lines,
                 pack_video: video,
@@ -169,6 +201,8 @@ fn main() {
                 alignment,
                 preset,
                 backing: match arg(&args, "--backing").as_deref() {
+                    None if custom_backing.is_some() => render::BackingChoice::Custom,
+                    Some("custom") => render::BackingChoice::Custom,
                     None | Some("auto") => render::BackingChoice::Auto,
                     Some("pack") => render::BackingChoice::PackBacking,
                     Some("nocentre") => render::BackingChoice::SourceNoCentre,
@@ -181,6 +215,13 @@ fn main() {
                 hw_encoder: arg(&args, "--hw"),
                 dub_gain_db: 0.0,
                 backing_gain_db: 0.0,
+                duck_db: arg(&args, "--duck")
+                    .map(|d| {
+                        d.parse()
+                            .unwrap_or_else(|_| die("--duck takes a number of dB"))
+                    })
+                    .unwrap_or(render::DEFAULT_DUCK_DB),
+                custom_backing,
             };
             let script =
                 std::env::temp_dir().join(format!("choicer-splicer-{}.txt", std::process::id()));

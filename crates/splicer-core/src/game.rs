@@ -88,6 +88,8 @@ pub struct Line {
     pub timestamps: Vec<f64>,
     /// Where the timing came from: "pack" (ini/txt) or "filename".
     pub timing_source: Option<String>,
+    /// Length of the recording in seconds, read from the WAV header (None if unknown).
+    pub duration: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -344,6 +346,7 @@ pub fn load_lines(session_dir: &Path, pack_dir: Option<&Path>) -> Vec<Line> {
             character: character_from_key(key),
             timestamps,
             timing_source: src.map(str::to_string),
+            duration: wav_duration(&p),
         });
     }
     lines.sort_by(|a, b| {
@@ -353,6 +356,46 @@ pub fn load_lines(session_dir: &Path, pack_dir: Option<&Path>) -> Vec<Line> {
             .then_with(|| natural_key(&a.key).cmp(&natural_key(&b.key)))
     });
     lines
+}
+
+/// Reads a WAV file's length from its header without loading the audio.
+pub fn wav_duration(p: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(p).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    let mut hdr = [0u8; 12];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut byte_rate = None;
+    let mut pos = 12u64;
+    while pos + 8 <= file_len {
+        let mut ch = [0u8; 8];
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        f.read_exact(&mut ch).ok()?;
+        let size = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        match &ch[0..4] {
+            b"fmt " => {
+                let mut fmt = [0u8; 12];
+                f.read_exact(&mut fmt).ok()?;
+                byte_rate = Some(u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]) as u64);
+            }
+            b"data" => {
+                let avail = file_len - (pos + 8);
+                let size = if size == 0 || size == u32::MAX as u64 {
+                    avail
+                } else {
+                    size.min(avail)
+                };
+                let rate = byte_rate.filter(|&r| r > 0)?;
+                return Some(size as f64 / rate as f64);
+            }
+            _ => {}
+        }
+        pos += 8 + size + (size & 1);
+    }
+    None
 }
 
 fn natural_key(k: &str) -> (u64, String) {

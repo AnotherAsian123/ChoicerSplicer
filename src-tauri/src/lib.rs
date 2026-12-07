@@ -125,6 +125,8 @@ struct RenderArgs {
     hw_encoder: Option<String>,
     dub_gain_db: Option<f64>,
     backing_gain_db: Option<f64>,
+    duck_db: Option<f64>,
+    custom_backing_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -392,6 +394,43 @@ async fn start_render(
             Some(p) if args.source_kind != render::SourceKind::PackVideo => ffmpeg::probe(&ff, p),
             _ => pack_info.clone(),
         };
+        let custom_backing = match (&args.backing, &args.custom_backing_path) {
+            (render::BackingChoice::Custom, Some(p)) if !p.is_empty() => {
+                let path = PathBuf::from(p);
+                let info = ffmpeg::probe(&ff, &path);
+                let progress = |f: f64, _: &str| {
+                    let _ = app.emit(
+                        "progress",
+                        Progress {
+                            task: "render",
+                            fraction: f,
+                            stage: "Lining up your background".into(),
+                        },
+                    );
+                };
+                let m = align::find_scene(
+                    &ff,
+                    &video,
+                    &path,
+                    &align::FindOptions {
+                        hint: None,
+                        hint_window: 300.0,
+                        source_duration: info.duration,
+                        cancel: &cancel,
+                        progress: &progress,
+                    },
+                )
+                .map_err(|e| format!("Couldn't line up your background file: {e}"))?;
+                Some(render::CustomBacking {
+                    path,
+                    alignment: render::Alignment {
+                        offset: m.offset,
+                        ratio: m.ratio,
+                    },
+                })
+            }
+            _ => None,
+        };
         let req = render::RenderRequest {
             lines: session.lines,
             pack_video: video,
@@ -413,6 +452,11 @@ async fn start_render(
             hw_encoder: args.hw_encoder.filter(|s| !s.is_empty()),
             dub_gain_db: args.dub_gain_db.unwrap_or(0.0),
             backing_gain_db: args.backing_gain_db.unwrap_or(0.0),
+            duck_db: args
+                .duck_db
+                .unwrap_or(render::DEFAULT_DUCK_DB)
+                .clamp(0.0, 40.0),
+            custom_backing,
         };
         let script = temp_file("graph", "txt");
         let plan =

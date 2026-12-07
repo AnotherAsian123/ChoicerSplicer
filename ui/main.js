@@ -357,6 +357,15 @@ document.querySelectorAll('input[name="preset"]').forEach((r) => r.addEventListe
 for (const [id, out] of [["dub-gain", "dub-gain-val"], ["bg-gain", "bg-gain-val"]]) {
   $(id).oninput = () => ($(out).textContent = `${$(id).value} dB`);
 }
+$("duck").oninput = () => ($("duck-val").textContent = Number($("duck").value) === 0 ? "Off" : `${$("duck").value} dB`);
+$("backing").onchange = () => show($("custom-bg"), $("backing").value === "custom");
+$("pick-custom-bg").onclick = async () => {
+  const p = await dialog.open({
+    title: "Choose your background audio (voices removed)",
+    filters: [{ name: "Audio or video", extensions: ["wav", "flac", "mp3", "m4a", "aac", "ogg", "opus", "mka", "mkv", "mp4", "mov", "webm"] }, { name: "All files", extensions: ["*"] }],
+  });
+  if (p) $("custom-bg-path").value = p;
+};
 
 // ---------- output ----------
 async function suggestOutput() {
@@ -382,6 +391,7 @@ $("render").onclick = async () => {
     if (!state.sourcePath) return toast("Choose your video file first.");
     if (!state.match) return toast("Press 'Find the scene' first so the dub lines up.");
   }
+  if ($("backing").value === "custom" && !$("custom-bg-path").value) return toast("Choose your background file first (More options).");
   show($("done"), false); show($("render-error"), false);
   setBusy("render");
   try {
@@ -399,6 +409,8 @@ $("render").onclick = async () => {
         hw_encoder: $("hw-encoder").value || null,
         dub_gain_db: Number($("dub-gain").value),
         backing_gain_db: Number($("bg-gain").value),
+        duck_db: Number($("duck").value),
+        custom_backing_path: $("backing").value === "custom" ? $("custom-bg-path").value : null,
       },
     });
     state.lastOutput = r.output;
