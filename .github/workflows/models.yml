@@ -1,0 +1,125 @@
+name: Models
+
+# Converts the optional AI voice-removal models to ONNX and publishes them, with the ONNX
+# Runtime library, as the `models-v1` release that the app downloads from.
+#
+# - Pushing changes under tools/models/ (any branch) does a test build: convert, check the ONNX
+#   files against the original PyTorch models, run them through the Rust engine, and keep the
+#   files as a workflow artifact.
+# - Pushing a branch named release/models-v1 (or running this by hand with "publish") also
+#   publishes the release.
+#
+# Sources (downloaded fresh, checked against known SHA-256s):
+#   TIGER-DnR  https://huggingface.co/JusperLee/TIGER-DnR           Apache-2.0
+#   Bandit v2  https://zenodo.org/records/12701995 (multi)          CC BY-SA 4.0 weights
+#   ONNX Runtime + DirectML (NuGet)                                  MIT / Microsoft DirectML licence
+
+on:
+  push:
+    branches: ["release/models-v*"]
+  pull_request:
+    paths: ["tools/models/**", ".github/workflows/models.yml"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the models-v1 release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: models-v1
+  TIGER_REPO_COMMIT: 9f18d4a10a7137e1ce8052cfb62215179f1287b6
+  BANDIT_REPO_COMMIT: d5563d9031e95fdaa3e5a73d5020b9a0df61adb6
+  TIGER_SHA256: dd1c696e72f6adea0085ef1af640882a8260519ad666422835e387a5b4abdd2a
+  BANDIT_SHA256: abcfccf65446752a057f4a302c941479a54b7560ebf8d7bca039d2ea98e64cfc
+  ORT_DML_VERSION: 1.24.4
+  DIRECTML_VERSION: 1.15.4
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Python packages
+        run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchaudio
+          pip install -r tools/models/requirements.txt
+      - name: Model source code
+        run: |
+          git clone https://github.com/JusperLee/TIGER work/tiger
+          git -C work/tiger checkout "$TIGER_REPO_COMMIT"
+          git clone https://github.com/kwatcharasupat/bandit-v2 work/bandit-v2
+          git -C work/bandit-v2 checkout "$BANDIT_REPO_COMMIT"
+      - name: Download weights
+        run: |
+          curl -fL --retry 3 -o work/tiger-dnr.safetensors https://huggingface.co/JusperLee/TIGER-DnR/resolve/main/model.safetensors
+          curl -fL --retry 3 -o work/bandit-multi.ckpt "https://zenodo.org/records/12701995/files/checkpoint-multi.ckpt?download=1"
+          echo "$TIGER_SHA256  work/tiger-dnr.safetensors" | sha256sum -c
+          echo "$BANDIT_SHA256  work/bandit-multi.ckpt" | sha256sum -c
+      - name: Convert TIGER-DnR
+        run: |
+          mkdir -p dist
+          python tools/models/export_tiger.py work/tiger work/tiger-dnr.safetensors dist/tiger-dnr-dialog.onnx
+      - name: Convert Bandit v2
+        run: |
+          BANDIT_SRC=work/bandit-v2 python tools/models/export_bandit.py work/bandit-multi.ckpt dist/bandit-v2-speech.onnx 8
+      - name: ONNX Runtime for Windows (with DirectML)
+        run: |
+          mkdir -p work/nuget dist
+          curl -fL -o work/nuget/ort.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/$ORT_DML_VERSION/microsoft.ml.onnxruntime.directml.$ORT_DML_VERSION.nupkg"
+          curl -fL -o work/nuget/dml.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/$DIRECTML_VERSION/microsoft.ai.directml.$DIRECTML_VERSION.nupkg"
+          unzip -j -o work/nuget/ort.nupkg runtimes/win-x64/native/onnxruntime.dll runtimes/win-x64/native/onnxruntime_providers_shared.dll -d dist
+          unzip -j -o work/nuget/dml.nupkg bin/x64-win/DirectML.dll -d dist
+          unzip -p work/nuget/ort.nupkg LICENSE > dist/ONNXRUNTIME-LICENSE.txt
+          unzip -p work/nuget/ort.nupkg ThirdPartyNotices.txt > dist/ONNXRUNTIME-ThirdPartyNotices.txt
+          unzip -p work/nuget/dml.nupkg LICENSE.txt > dist/DIRECTML-LICENSE.txt
+      - name: Run the models through the Rust engine
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install "onnxruntime==$ORT_DML_VERSION"
+          export ORT_DYLIB_PATH=$(python -c "import onnxruntime, glob, os; print(glob.glob(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi', 'libonnxruntime.so*'))[0])")
+          mkdir -p work/store/models
+          cp dist/*.onnx work/store/models/
+          cargo build -p splicer-core --release --bin splicer-cli
+          for m in tiger-dnr bandit-v2; do
+            ./target/release/splicer-cli separate work/tiger/test/test_mixture_466.wav "work/bg-$m.wav" --model $m --models work/store --cpu
+          done
+          python tools/models/check_separation.py work/tiger work/tiger-dnr.safetensors work/tiger/test/test_mixture_466.wav work/bg-tiger-dnr.wav work/bg-bandit-v2.wav
+      - name: Manifest
+        run: python tools/models/make_manifest.py dist > dist/models.json && cat dist/models.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: models
+          path: dist/
+          retention-days: 14
+      - name: Publish release
+        if: startsWith(github.ref_name, 'release/models-v') || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > work/notes.md <<'EOF'
+          Optional AI voice-removal models for Choicer Splicer. **You don't need to download anything here**: the app fetches these files itself when you pick "Remove voices with AI".
+
+          | File | What it is | Licence |
+          | --- | --- | --- |
+          | `tiger-dnr-dialog.onnx` | Dialogue branch of [TIGER-DnR](https://huggingface.co/JusperLee/TIGER-DnR) (Xu, Li, Chen and Hu, Tsinghua University), converted to ONNX | Apache-2.0 |
+          | `bandit-v2-speech.onnx` | Speech branch of the multilingual [Bandit v2](https://github.com/kwatcharasupat/bandit-v2) model (Watcharasupat, Wu and Orife), converted to ONNX | CC BY-SA 4.0 |
+          | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | [ONNX Runtime](https://github.com/microsoft/onnxruntime) with DirectML, Windows x64 | MIT |
+          | `DirectML.dll` | [DirectML](https://github.com/microsoft/DirectML) runtime for graphics-card acceleration | Microsoft DirectML licence |
+
+          The ONNX files are adaptations of the original models' weights made by `tools/models/` in this repository; they are shared under the same licences. `models.json` lists every file's size and SHA-256, which the app checks after downloading.
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --title "AI voice-removal models (v1)" --notes-file work/notes.md --prerelease
+          fi

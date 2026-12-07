@@ -244,6 +244,7 @@ document.querySelectorAll('input[name="source"]').forEach((r) =>
     $("find-scene").textContent = r.value === "film" ? "🔍 Find the scene" : "🎯 Line up my clip";
     updateMatchUI();
     updatePresetAvailability();
+    updateAiPanel();
     suggestOutput();
   })
 );
@@ -262,6 +263,7 @@ $("pick-source").onclick = async () => {
   try {
     const i = await invoke("probe_media", { path: p });
     state.sourceInfo = i;
+    updateAiPanel();
     const bits = [];
     if (i.width && i.height) bits.push(`${i.width}×${i.height}`);
     if (i.fps) bits.push(`${i.fps.toFixed(3)} fps`);
@@ -358,7 +360,110 @@ for (const [id, out] of [["dub-gain", "dub-gain-val"], ["bg-gain", "bg-gain-val"
   $(id).oninput = () => ($(out).textContent = `${$(id).value} dB`);
 }
 $("duck").oninput = () => ($("duck-val").textContent = Number($("duck").value) === 0 ? "Off" : `${$("duck").value} dB`);
-$("backing").onchange = () => show($("custom-bg"), $("backing").value === "custom");
+$("backing").onchange = () => {
+  show($("custom-bg"), $("backing").value === "custom");
+  updateAiPanel();
+};
+
+// ---------- AI voice removal ----------
+const ai = { status: null };
+const isAi = () => $("backing").value.startsWith("ai_");
+
+async function refreshAi() {
+  try { ai.status = await invoke("ai_status"); } catch { ai.status = null; }
+  renderAi();
+}
+
+function renderAi() {
+  const st = ai.status;
+  if (!st) return;
+  $("ai-gpu").checked = st.gpu;
+  const box = $("ai-models");
+  box.innerHTML = "";
+  for (const m of st.models) {
+    const card = document.createElement("label");
+    card.className = "ai-model";
+    card.title = `${m.credit}\nLicence: ${m.licence}`;
+    const radio = document.createElement("input");
+    radio.type = "radio"; radio.name = "ai-model"; radio.value = m.id; radio.checked = m.id === st.selected;
+    radio.onchange = () => selectAi();
+    const name = document.createElement("b"); name.textContent = m.name;
+    const blurb = document.createElement("small"); blurb.textContent = m.blurb;
+    const row = document.createElement("div"); row.className = "ai-row";
+    const badge = document.createElement("span");
+    badge.className = "badge" + (m.installed ? " ok" : "");
+    badge.textContent = m.installed ? "Downloaded" : `About ${m.approx_mb} MB`;
+    const btn = document.createElement("button");
+    btn.className = m.installed ? "ghost" : "secondary";
+    btn.textContent = m.installed ? "Remove" : "Download";
+    btn.onclick = (e) => { e.preventDefault(); m.installed ? removeAi(m) : downloadAi(m); };
+    row.append(badge, btn);
+    card.append(radio, name, blurb, row);
+    box.append(card);
+  }
+  $("ai-cache").textContent = st.cache_mb > 0.5
+    ? `Kept results use ${st.cache_mb.toFixed(0)} MB.`
+    : "";
+  if (st.cache_mb > 0.5) {
+    const clear = document.createElement("a");
+    clear.href = "#"; clear.textContent = " Clear them";
+    clear.onclick = async (e) => { e.preventDefault(); ai.status = await invoke("ai_clear_cache"); renderAi(); };
+    $("ai-cache").append(clear);
+  }
+  updateAiPanel();
+}
+
+function selectedAiModel() {
+  return document.querySelector('input[name="ai-model"]:checked')?.value ?? ai.status?.selected ?? "tiger-dnr";
+}
+
+async function selectAi() {
+  try { ai.status = await invoke("ai_select", { model: selectedAiModel(), gpu: $("ai-gpu").checked }); } catch { /* ignore */ }
+  renderAi();
+}
+$("ai-gpu").onchange = selectAi;
+$("ai-cancel").onclick = () => invoke("cancel");
+
+function updateAiPanel() {
+  show($("ai-panel"), isAi());
+  const ch = state.sourceKind === "pack_video" ? 2 : (state.sourceInfo?.audio_channels ?? 0);
+  const notes = {
+    ai_voices: "The AI listens to the scene's audio and takes the original voices out, keeping the music and sound effects.",
+    ai_centre: ch && ch !== 6 && ch !== 8
+      ? `Your video has ${ch} audio channels, so this needs a 5.1 or 7.1 source. Use "Remove voices with AI" instead.`
+      : "Best for 5.1/7.1 films: the AI cleans only the centre channel, where the dialogue is, and every other channel is kept untouched.",
+  };
+  $("ai-mode-note").textContent = notes[$("backing").value] ?? "";
+}
+
+async function downloadAi(m) {
+  if (state.busy) return toast("Wait for the current job to finish first.");
+  state.busy = "ai-download";
+  show($("ai-progress")); show($("ai-cancel"));
+  setAiProgress(0, "Starting download…");
+  try {
+    ai.status = await invoke("ai_download", { model: m.id });
+    toast(`${m.name} is ready.`);
+  } catch (e) {
+    const msg = errText(e);
+    toast(msg === "cancelled" ? "Download cancelled" : `Download failed: ${msg}`, 5000);
+    await refreshAi();
+  } finally {
+    state.busy = null;
+    show($("ai-progress"), false); show($("ai-cancel"), false);
+    renderAi();
+  }
+}
+
+async function removeAi(m) {
+  try { ai.status = await invoke("ai_remove", { model: m.id }); renderAi(); }
+  catch (e) { toast(errText(e)); }
+}
+
+function setAiProgress(f, text) {
+  $("ai-progress-bar").style.width = `${Math.round(f * 100)}%`;
+  $("ai-progress-text").textContent = text;
+}
 $("pick-custom-bg").onclick = async () => {
   const p = await dialog.open({
     title: "Choose your background audio (voices removed)",
@@ -392,6 +497,10 @@ $("render").onclick = async () => {
     if (!state.match) return toast("Press 'Find the scene' first so the dub lines up.");
   }
   if ($("backing").value === "custom" && !$("custom-bg-path").value) return toast("Choose your background file first (More options).");
+  if (isAi()) {
+    const m = ai.status?.models.find((x) => x.id === selectedAiModel());
+    if (m && !m.installed) return toast(`Download ${m.name} first (More options).`, 4000);
+  }
   show($("done"), false); show($("render-error"), false);
   setBusy("render");
   try {
@@ -411,6 +520,8 @@ $("render").onclick = async () => {
         backing_gain_db: Number($("bg-gain").value),
         duck_db: Number($("duck").value),
         custom_backing_path: $("backing").value === "custom" ? $("custom-bg-path").value : null,
+        ai_model: isAi() ? selectedAiModel() : null,
+        ai_gpu: $("ai-gpu").checked,
       },
     });
     state.lastOutput = r.output;
@@ -452,12 +563,14 @@ function setProgress(f, text) {
 }
 listen("progress", (e) => {
   const p = e.payload;
+  if (p.task === "ai-download") return setAiProgress(p.fraction, p.stage);
   if (state.busy === p.task) setProgress(p.fraction, p.stage);
 });
 
 // ---------- boot ----------
 (async function boot() {
   const s = await refreshStatus();
+  await refreshAi();
   await loadSessions();
   if (!s.ffmpeg) openFfmpegDialog();
 })();

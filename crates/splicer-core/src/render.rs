@@ -57,7 +57,18 @@ pub enum BackingChoice {
     /// A background file the user made themselves (e.g. vocals removed with UVR). It is lined
     /// up with the pack video automatically; see [`RenderRequest::custom_backing`].
     Custom,
+    /// The source's own audio with the voices removed by the AI model (any source).
+    AiVoices,
+    /// 5.1/7.1 only: the AI cleans just the centre channel, which is folded back into a
+    /// stereo downmix with every other channel untouched.
+    AiCentre,
     None,
+}
+
+impl BackingChoice {
+    pub fn is_ai(self) -> bool {
+        matches!(self, BackingChoice::AiVoices | BackingChoice::AiCentre)
+    }
 }
 
 /// The user's own background file and where it sits relative to the pack video
@@ -118,6 +129,10 @@ pub struct RenderRequest {
     pub duck_db: f64,
     /// Required for [`BackingChoice::Custom`].
     pub custom_backing: Option<CustomBacking>,
+    /// Required for the AI choices: the separated background, already trimmed to the output
+    /// (its first sample is output time 0). Made by [`crate::separate::make_background`] for
+    /// the span [`ai_span`] returns.
+    pub ai_backing: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +164,8 @@ pub enum PlanError {
     UnsafeOutput,
     #[error("choose your background file first")]
     MissingCustomBacking,
+    #[error("the voices haven't been removed yet")]
+    MissingAiBacking,
 }
 
 fn db(v: f64) -> String {
@@ -226,6 +243,85 @@ pub fn no_centre_pan(channels: u32) -> Option<String> {
     }
 }
 
+/// The alignment actually used: the pack video is its own timeline.
+fn effective_alignment(req: &RenderRequest) -> Alignment {
+    let mut al = if req.source_kind != SourceKind::PackVideo {
+        req.alignment
+    } else {
+        Alignment::default()
+    };
+    if al.ratio <= 0.0 {
+        al.ratio = 1.0;
+    }
+    al
+}
+
+/// Where the output starts in the source, how long it is, and whether the input is trimmed.
+fn cut_range(
+    req: &RenderRequest,
+    warnings: &mut Vec<String>,
+) -> Result<(f64, f64, bool), PlanError> {
+    let al = effective_alignment(req);
+    let ratio = al.ratio;
+    let scene_len = req.pack_duration * ratio;
+    let src_len = req.source_info.duration.unwrap_or(f64::MAX);
+    // Where the output starts in the source, and how long it is.
+    let (cut_start, duration, trim_input) = match (req.source_kind, req.preset) {
+        (SourceKind::PackVideo, _) => (0.0, req.pack_duration, false),
+        (SourceKind::PreCutClip, Preset::Archive) => {
+            // Stream copy cannot cut frame-exactly, so keep the whole clip and shift the audio.
+            if al.offset.abs() > 0.5 {
+                warnings.push(format!(
+                    "Archive keeps your whole clip; the scene starts {:.3}s into it.",
+                    al.offset
+                ));
+            }
+            (0.0, src_len.min(f64::MAX), false)
+        }
+        (SourceKind::PreCutClip, _) => {
+            let start = al.offset.max(0.0);
+            if start >= src_len {
+                return Err(PlanError::NothingToRender(al.offset));
+            }
+            let dur = (al.offset + scene_len - start).min(src_len - start);
+            (start, dur, start > 0.0 || dur < src_len - 0.01)
+        }
+        (SourceKind::Film, _) => {
+            let start = al.offset.max(0.0);
+            if start >= src_len {
+                return Err(PlanError::NothingToRender(al.offset));
+            }
+            (
+                start,
+                (al.offset + scene_len - start).min(src_len - start),
+                true,
+            )
+        }
+    };
+    let duration = if duration.is_finite() && duration < f64::MAX / 2.0 {
+        duration
+    } else {
+        req.pack_duration
+    };
+    Ok((cut_start, duration, trim_input))
+}
+
+/// The span of the video source the AI background must cover: `(file, start, length)`.
+/// `start`/`length` are `None` when the whole file is used.
+pub fn ai_span(req: &RenderRequest) -> Result<(PathBuf, Option<f64>, Option<f64>), PlanError> {
+    let src = if req.source_kind != SourceKind::PackVideo {
+        req.source.clone().ok_or(PlanError::MissingSource)?
+    } else {
+        req.pack_video.clone()
+    };
+    let (cut_start, duration, trim) = cut_range(req, &mut Vec::new())?;
+    Ok(if trim {
+        (src, Some(cut_start), Some(duration))
+    } else {
+        (src, None, Some(duration))
+    })
+}
+
 pub fn build_plan(
     req: &RenderRequest,
     ff: &FfmpegInfo,
@@ -265,53 +361,9 @@ pub fn build_plan(
         _ => {}
     }
 
-    let al = if own {
-        req.alignment
-    } else {
-        Alignment::default()
-    };
-    let ratio = if al.ratio > 0.0 { al.ratio } else { 1.0 };
-    let scene_len = req.pack_duration * ratio;
-    let src_len = req.source_info.duration.unwrap_or(f64::MAX);
-
-    // Where the output starts in the source, and how long it is.
-    let (cut_start, duration, trim_input) = match (req.source_kind, req.preset) {
-        (SourceKind::PackVideo, _) => (0.0, req.pack_duration, false),
-        (SourceKind::PreCutClip, Preset::Archive) => {
-            // Stream copy cannot cut frame-exactly, so keep the whole clip and shift the audio.
-            if al.offset.abs() > 0.5 {
-                warnings.push(format!(
-                    "Archive keeps your whole clip; the scene starts {:.3}s into it.",
-                    al.offset
-                ));
-            }
-            (0.0, src_len.min(f64::MAX), false)
-        }
-        (SourceKind::PreCutClip, _) => {
-            let start = al.offset.max(0.0);
-            if start >= src_len {
-                return Err(PlanError::NothingToRender(al.offset));
-            }
-            let dur = (al.offset + scene_len - start).min(src_len - start);
-            (start, dur, start > 0.0 || dur < src_len - 0.01)
-        }
-        (SourceKind::Film, _) => {
-            let start = al.offset.max(0.0);
-            if start >= src_len {
-                return Err(PlanError::NothingToRender(al.offset));
-            }
-            (
-                start,
-                (al.offset + scene_len - start).min(src_len - start),
-                true,
-            )
-        }
-    };
-    let duration = if duration.is_finite() && duration < f64::MAX / 2.0 {
-        duration
-    } else {
-        req.pack_duration
-    };
+    let al = effective_alignment(req);
+    let ratio = al.ratio;
+    let (cut_start, duration, trim_input) = cut_range(req, &mut warnings)?;
 
     // ---- Inputs ----
     let mut args: Vec<String> = [
@@ -349,6 +401,7 @@ pub fn build_plan(
         BackingChoice::Custom if req.custom_backing.is_none() => {
             return Err(PlanError::MissingCustomBacking)
         }
+        b if b.is_ai() && req.ai_backing.is_none() => return Err(PlanError::MissingAiBacking),
         BackingChoice::PackBacking if req.pack_backing.is_none() => {
             warnings.push("This pack has no backing track; using none.".into());
             BackingChoice::None
@@ -412,6 +465,15 @@ pub fn build_plan(
             let at = al.offset - ratio * c.alignment.offset / c_ratio - cut_start;
             place(&format!("[{idx}:a]"), at, "[bgraw]", &extra, &mut g);
         }
+        BackingChoice::AiVoices | BackingChoice::AiCentre => {
+            let p = req.ai_backing.as_ref().unwrap();
+            args.extend(["-i".into(), p.to_string_lossy().into_owned()]);
+            let idx = next_input;
+            next_input += 1;
+            // Made from exactly the output's span, so it starts at output time 0.
+            let extra = format!("volume={}", db(req.backing_gain_db));
+            place(&format!("[{idx}:a]"), 0.0, "[bgraw]", &extra, &mut g);
+        }
         BackingChoice::SourceNoCentre | BackingChoice::SourceFull => {
             let mut extra = String::new();
             if backing == BackingChoice::SourceNoCentre {
@@ -428,6 +490,8 @@ pub fn build_plan(
         backing,
         BackingChoice::PackBacking
             | BackingChoice::Custom
+            | BackingChoice::AiVoices
+            | BackingChoice::AiCentre
             | BackingChoice::SourceNoCentre
             | BackingChoice::SourceFull
     );
@@ -718,6 +782,7 @@ mod tests {
             backing_gain_db: 0.0,
             duck_db: 0.0,
             custom_backing: None,
+            ai_backing: None,
         }
     }
 
@@ -870,6 +935,33 @@ mod tests {
         assert!(p.filter_script.contains("atrim=start=25.000000"));
         assert!(!p.filter_script.contains("atempo"));
         assert_eq!(p.backing_used, BackingChoice::Custom);
+    }
+
+    #[test]
+    fn ai_background_covers_the_output_span() {
+        let mut r = req(SourceKind::Film, Preset::Lossless);
+        r.backing = BackingChoice::AiCentre;
+        assert!(matches!(
+            build_plan(&r, &ff(9), Path::new("/t/g.txt"), None),
+            Err(PlanError::MissingAiBacking)
+        ));
+        // The film is cut from the scene's start, so the AI background must cover that span.
+        let (file, start, len) = ai_span(&r).unwrap();
+        assert_eq!(file, PathBuf::from("/films/movie.mkv"));
+        assert_eq!(start, Some(100.0));
+        assert_eq!(len, Some(12.0));
+        r.ai_backing = Some("/cache/bg.wav".into());
+        let p = build_plan(&r, &ff(9), Path::new("/t/g.txt"), None).unwrap();
+        assert!(p.args.contains(&"/cache/bg.wav".to_string()));
+        assert!(p.filter_script.contains("adelay=delays=0S"));
+        assert_eq!(p.backing_used, BackingChoice::AiCentre);
+
+        // The pack video is used whole.
+        let mut r = req(SourceKind::PackVideo, Preset::Archive);
+        r.backing = BackingChoice::AiVoices;
+        let (file, start, len) = ai_span(&r).unwrap();
+        assert_eq!(file, PathBuf::from("/pack/dub_video.ogv"));
+        assert_eq!((start, len), (None, Some(12.0)));
     }
 
     #[test]

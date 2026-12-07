@@ -1,0 +1,16 @@
+# torch and torchaudio come from the CPU wheel index (see .github/workflows/models.yml)
+onnx
+onnxscript
+onnxruntime==1.24.4
+safetensors
+soundfile
+pyyaml
+omegaconf
+einops
+librosa
+torch_complex
+typeguard==2.13.3
+rich
+huggingface_hub
+pytorch_lightning
+numpy
