@@ -1,0 +1,93 @@
+<p align="center"><img src="src-tauri/icons/icon.png" width="96" alt="Choicer Splicer logo"></p>
+
+<h1 align="center">Choicer Splicer</h1>
+
+<p align="center">Turn the dubs you record in <b>The Choicer Voicer</b> into one full-scene video, without losing quality.</p>
+
+---
+
+The Choicer Voicer saves each dubbed line as its own WAV file and never saves a finished video. Choicer Splicer finds your saved dubs, puts every line at the right moment, mixes it over the scene's background audio, and renders the whole scene with **ffmpeg**.
+
+## Features
+
+- **Finds your dubs automatically** in `%APPDATA%\YeahMaybe\ChoicerVoicer\game`, grouped by voice pack. It only ever *reads* the game's files and never changes or deletes them.
+- **Three ways to get the video:**
+  1. **Pack video**: use the clip the game uses.
+  2. **My clip**: bring a scene you cut yourself from a higher-quality copy. Choicer Splicer lines your dub up with it automatically, so a cut a few frames out is corrected.
+  3. **My film**: point it at the whole film or episode. It finds the scene by matching soundtracks (frame-accurate, and it handles PAL speed-up) and cuts it for you. It also shows **Start and End timestamps you can copy** if you'd rather cut the film yourself.
+- **Three quality presets:**
+
+  | Preset | Video | Audio | File |
+  |---|---|---|---|
+  | **Archive** | copied untouched (bit-identical) | FLAC (lossless) | `.mkv` |
+  | **Lossless** | x264 `-qp 0` (pixel-identical) | FLAC (lossless) | `.mkv` |
+  | **YouTube** | H.264 CRF 14 (or NVENC / Quick Sync / AMF) | AAC 384k | `.mp4` |
+
+- **Removes the original voices** when your film has 5.1/7.1 audio, by dropping the centre (dialogue) channel. It uses the pack's backing track when there is one.
+- **Lightweight**: a single small exe built with [Tauri 2](https://tauri.app). Video is never loaded into memory, and scene finding reads only the audio.
+- **Portable**: unzip and run. No installer needed.
+
+## Download
+
+Grab the latest build from **[Releases](../../releases)**:
+
+- `ChoicerSplicer-vX.Y.Z-portable-x64.zip`: unzip anywhere and run `Choicer Splicer.exe`. Settings stay in a `data` folder beside it.
+- `Choicer Splicer_X.Y.Z_x64-setup.exe`: a normal installer, if you prefer Start-menu shortcuts.
+
+Windows 10 and 11 already include the Microsoft Edge WebView2 runtime the app uses.
+
+> **SmartScreen:** builds aren't code-signed yet, so Windows may say it "protected your PC". Click **More info → Run anyway**.
+
+### ffmpeg (required, not bundled)
+
+Choicer Splicer uses the **ffmpeg already installed on your PC**, so you choose and update it yourself. If it isn't found, the app offers to install it for you, or you can run:
+
+```powershell
+winget install Gyan.FFmpeg
+```
+
+It looks for ffmpeg on your `PATH`, in winget, Scoop and Chocolatey locations, or as an `ffmpeg.exe` placed next to the app. You can also browse to one in **Settings**. ffmpeg 7 or newer is recommended. 6.x works too.
+
+## How it works
+
+```
+game\recordings\dub_recordings\<pack>\<date time>\_dubrecord_<line>.wav   ← your lines (16-bit, 48 kHz)
+game\packs_voice\<pack>\dub_video.ogv                                     ← the scene (Theora)
+game\packs_voice\<pack>\<line>.ini                                        ← dub_timestamps = [seconds, ...]
+game\packs_voice\<pack>\_backing_track.*                                  ← background audio (optional)
+```
+
+Each line is delayed to its timestamp with sample accuracy (`adelay=…S`) and mixed at its original level (`amix normalize=0`) over the background audio. The result is muxed with the video. The full filter graph goes to ffmpeg as a file, so long scenes don't hit Windows' command-line length limit.
+
+Scene finding decodes just the soundtrack at 4 kHz and streams it through an FFT cross-correlation. It then refines the match at 16 kHz near the start and end of the scene to get the exact offset and speed ratio. See [`docs/research.md`](docs/research.md) for the full background.
+
+## Command line
+
+The same engine is available as `splicer-cli` for scripting:
+
+```powershell
+splicer-cli sessions
+splicer-cli find   "<session folder>" "D:\Films\Movie.mkv" --hint 4300
+splicer-cli render "<session folder>" out.mp4 --preset youtube --film "D:\Films\Movie.mkv"
+```
+
+## Building from source
+
+Requirements: [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 20+, and on Windows the "Desktop development with C++" build tools.
+
+```powershell
+npm install
+npm run dev              # run the app with live reload
+npm run build            # release exe + NSIS installer (target\release\)
+cargo test --workspace   # engine tests (no ffmpeg needed)
+```
+
+The UI is plain HTML, CSS and JS in [`ui/`](ui), with no bundler. The engine lives in [`crates/splicer-core`](crates/splicer-core), and the Tauri shell is in [`src-tauri`](src-tauri).
+
+## Sharing on YouTube
+
+Use the **YouTube** preset. Clips from films and TV often trigger Content ID claims. Uploading as **Unlisted** is the easiest way to share with friends and family. (This is general information, not legal advice.)
+
+## Licence
+
+[MIT](LICENSE). Choicer Splicer is a fan-made tool and is not affiliated with YeahMaybe or The Choicer Voicer. ffmpeg is a separate program installed by the user and is not distributed with this project.

@@ -1,0 +1,204 @@
+//! Command-line front end, handy for testing and scripting.
+//!
+//! ```text
+//! splicer-cli sessions [GAME_DIR]
+//! splicer-cli find  <SESSION_DIR> <FILM_OR_CLIP> [--hint SECONDS] [--game GAME_DIR]
+//! splicer-cli render <SESSION_DIR> <OUTPUT> [--preset archive|lossless|youtube]
+//!                    [--film FILE | --clip FILE] [--hint SECONDS] [--game GAME_DIR] [--ffmpeg PATH]
+//! ```
+
+use splicer_core::{align, ffmpeg, game, render, run};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1).cloned())
+}
+
+fn game_root_for(session_dir: &Path, explicit: Option<String>) -> PathBuf {
+    if let Some(g) = explicit {
+        return game::normalise_game_root(Path::new(&g));
+    }
+    // <game>/recordings/dub_recordings/<pack...>/<session>
+    session_dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "recordings"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(game::detect_game_root)
+        .expect("couldn't work out the game folder; pass --game")
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("error: {msg}");
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let ff = || {
+        ffmpeg::locate(arg(&args, "--ffmpeg").as_deref().map(Path::new)).unwrap_or_else(|| {
+            die("ffmpeg not found. Install it (winget install Gyan.FFmpeg) or pass --ffmpeg")
+        })
+    };
+    match args.first().map(String::as_str) {
+        Some("sessions") => {
+            let root = args
+                .get(1)
+                .map(|p| game::normalise_game_root(Path::new(p)))
+                .or_else(game::detect_game_root)
+                .unwrap_or_else(|| die("game folder not found"));
+            for s in game::scan_sessions(&root) {
+                println!(
+                    "{:?}  {}  {}  lines={}  timed={}",
+                    s.status,
+                    s.recorded_at.as_deref().unwrap_or("?"),
+                    s.id,
+                    s.lines.len(),
+                    s.lines.iter().filter(|l| !l.timestamps.is_empty()).count()
+                );
+            }
+        }
+        Some("find") => {
+            let sdir = PathBuf::from(args.get(1).unwrap_or_else(|| die("missing SESSION_DIR")));
+            let src = PathBuf::from(args.get(2).unwrap_or_else(|| die("missing FILM_OR_CLIP")));
+            let root = game_root_for(&sdir, arg(&args, "--game"));
+            let s = game::load_session(&root, &sdir);
+            let pack = s.pack.unwrap_or_else(|| die("voice pack not found"));
+            let video = pack.video.unwrap_or_else(|| die("pack has no dub_video"));
+            let f = ff();
+            let info = ffmpeg::probe(&f, &src);
+            let cancel = AtomicBool::new(false);
+            let progress = |p: f64, stage: &str| eprint!("\r{stage}: {:>3.0}%   ", p * 100.0);
+            let m = align::find_scene(
+                &f,
+                &video,
+                &src,
+                &align::FindOptions {
+                    hint: arg(&args, "--hint").and_then(|h| h.parse().ok()),
+                    hint_window: 300.0,
+                    source_duration: info.duration,
+                    cancel: &cancel,
+                    progress: &progress,
+                },
+            )
+            .unwrap_or_else(|e| die(e));
+            eprintln!();
+            println!("Start  {}", align::timecode(m.start));
+            println!("End    {}", align::timecode(m.end));
+            println!(
+                "Offset {:.4}s  ratio {:.6}  confidence {:.0}%  margin {:.1}",
+                m.offset,
+                m.ratio,
+                m.confidence * 100.0,
+                m.margin
+            );
+            for w in m.warnings {
+                println!("note: {w}");
+            }
+        }
+        Some("render") => {
+            let sdir = PathBuf::from(args.get(1).unwrap_or_else(|| die("missing SESSION_DIR")));
+            let out = PathBuf::from(args.get(2).unwrap_or_else(|| die("missing OUTPUT")));
+            let root = game_root_for(&sdir, arg(&args, "--game"));
+            let s = game::load_session(&root, &sdir);
+            let pack = s.pack.unwrap_or_else(|| die("voice pack not found"));
+            let video = pack
+                .video
+                .clone()
+                .unwrap_or_else(|| die("pack has no dub_video"));
+            let f = ff();
+            let preset = match arg(&args, "--preset").as_deref() {
+                None | Some("archive") => render::Preset::Archive,
+                Some("lossless") => render::Preset::Lossless,
+                Some("youtube") => render::Preset::Youtube,
+                Some(p) => die(format!("unknown preset {p}")),
+            };
+            let (kind, source) = if let Some(p) = arg(&args, "--film") {
+                (render::SourceKind::Film, Some(PathBuf::from(p)))
+            } else if let Some(p) = arg(&args, "--clip") {
+                (render::SourceKind::PreCutClip, Some(PathBuf::from(p)))
+            } else {
+                (render::SourceKind::PackVideo, None)
+            };
+            let pack_info = ffmpeg::probe(&f, &video);
+            let source_info = source
+                .as_deref()
+                .map(|p| ffmpeg::probe(&f, p))
+                .unwrap_or_else(|| pack_info.clone());
+            let alignment = if let Some(src) = &source {
+                let cancel = AtomicBool::new(false);
+                let progress = |p: f64, stage: &str| eprint!("\r{stage}: {:>3.0}%   ", p * 100.0);
+                let m = align::find_scene(
+                    &f,
+                    &video,
+                    src,
+                    &align::FindOptions {
+                        hint: arg(&args, "--hint").and_then(|h| h.parse().ok()),
+                        hint_window: 300.0,
+                        source_duration: source_info.duration,
+                        cancel: &cancel,
+                        progress: &progress,
+                    },
+                )
+                .unwrap_or_else(|e| die(e));
+                eprintln!(
+                    "\nScene at {} (ratio {:.6})",
+                    align::timecode(m.offset),
+                    m.ratio
+                );
+                render::Alignment {
+                    offset: m.offset,
+                    ratio: m.ratio,
+                }
+            } else {
+                render::Alignment::default()
+            };
+            let req = render::RenderRequest {
+                lines: s.lines,
+                pack_video: video,
+                pack_duration: pack_info
+                    .duration
+                    .unwrap_or_else(|| die("couldn't read the pack video's length")),
+                pack_backing: pack.backing,
+                source_kind: kind,
+                source,
+                source_info,
+                alignment,
+                preset,
+                backing: render::BackingChoice::Auto,
+                output: out,
+                max_height: arg(&args, "--max-height").and_then(|h| h.parse().ok()),
+                hw_encoder: arg(&args, "--hw"),
+                dub_gain_db: 0.0,
+                backing_gain_db: 0.0,
+            };
+            let script =
+                std::env::temp_dir().join(format!("choicer-splicer-{}.txt", std::process::id()));
+            let plan =
+                render::build_plan(&req, &f, &script, Some(&root)).unwrap_or_else(|e| die(e));
+            for w in &plan.warnings {
+                eprintln!("note: {w}");
+            }
+            if args.iter().any(|a| a == "--print") {
+                println!(
+                    "ffmpeg {}\n---\n{}",
+                    plan.args.join(" "),
+                    plan.filter_script
+                );
+            }
+            let cancel = AtomicBool::new(false);
+            run::execute(&f, &plan, &script, &cancel, &|p| {
+                eprint!("\rRendering {:>3.0}%", p * 100.0)
+            })
+            .unwrap_or_else(|e| die(e));
+            eprintln!("\nDone.");
+        }
+        _ => {
+            eprintln!("usage: splicer-cli sessions [GAME_DIR] | find <SESSION_DIR> <FILE> | render <SESSION_DIR> <OUTPUT> [options]");
+            std::process::exit(2);
+        }
+    }
+}

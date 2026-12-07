@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Choicer Splicer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="icon.png" alt="" class="logo" />
+      <div>
+        <h1>Choicer Splicer</h1>
+        <p class="tagline">Turn your Choicer Voicer dubs into one full scene</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button id="ffmpeg-pill" class="pill" title="ffmpeg status">ffmpeg: checking…</button>
+      <button id="refresh" class="ghost" title="Rescan recordings">↻ Rescan</button>
+      <button id="open-settings" class="ghost">⚙ Settings</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Session list -->
+    <aside class="sidebar">
+      <input id="search" type="search" placeholder="Search your dubs…" autocomplete="off" />
+      <ul id="sessions" class="session-list" aria-label="Your dubs"></ul>
+      <p id="sessions-empty" class="muted hidden"></p>
+    </aside>
+
+    <!-- Detail -->
+    <section id="detail" class="detail">
+      <div id="placeholder" class="placeholder">
+        <p>Pick a dub on the left to get started.</p>
+      </div>
+
+      <div id="detail-body" class="hidden">
+        <div class="scene-head">
+          <img id="thumb" class="thumb" alt="" />
+          <div class="scene-meta">
+            <h2 id="scene-title"></h2>
+            <p id="scene-sub" class="muted"></p>
+            <p id="scene-status" class="status"></p>
+            <details class="lines">
+              <summary id="lines-summary">Lines</summary>
+              <table><thead><tr><th>Line</th><th>Character</th><th>Starts at</th></tr></thead><tbody id="lines-body"></tbody></table>
+            </details>
+          </div>
+        </div>
+
+        <!-- Step 1: video source -->
+        <div class="card">
+          <h3><span class="step">1</span> Video</h3>
+          <div class="segmented" role="radiogroup" id="source-kind">
+            <label><input type="radio" name="source" value="pack_video" checked /><span>Pack video<small>The clip the game uses</small></span></label>
+            <label><input type="radio" name="source" value="pre_cut_clip" /><span>My clip<small>A scene I already cut</small></span></label>
+            <label><input type="radio" name="source" value="film" /><span>My film<small>Find the scene for me</small></span></label>
+          </div>
+
+          <div id="own-source" class="hidden">
+            <div class="row">
+              <input id="source-path" type="text" readonly placeholder="Choose a video file…" />
+              <button id="pick-source">Browse…</button>
+            </div>
+            <p id="source-info" class="muted small"></p>
+            <div id="hint-row" class="row hidden">
+              <label for="hint" class="inline-label">Roughly where? <span class="muted">(optional, speeds things up)</span></label>
+              <input id="hint" type="text" placeholder="e.g. 1:12:00" class="short" />
+            </div>
+            <div class="row">
+              <button id="find-scene" class="secondary">🔍 Find the scene</button>
+              <span id="find-note" class="muted small"></span>
+            </div>
+            <div id="match" class="match hidden">
+              <div class="tc-grid">
+                <div><span class="muted small">Start</span><code id="tc-start"></code></div>
+                <div><span class="muted small">End</span><code id="tc-end"></code></div>
+                <div><span class="muted small">Match</span><span id="tc-conf"></span></div>
+                <button id="copy-tc" class="ghost">📋 Copy timestamps</button>
+              </div>
+              <div class="nudge">
+                <span class="muted small">Fine-tune start:</span>
+                <button data-nudge="-1f">−1 frame</button>
+                <button data-nudge="-0.01">−10 ms</button>
+                <input id="offset" type="number" step="0.001" class="short" />
+                <button data-nudge="0.01">+10 ms</button>
+                <button data-nudge="1f">+1 frame</button>
+              </div>
+              <ul id="match-warnings" class="warnings"></ul>
+              <p class="muted small">Only need the timestamps? Copy them and cut the film in any editor, then come back and use <b>My clip</b>.</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2: output -->
+        <div class="card">
+          <h3><span class="step">2</span> Quality</h3>
+          <div class="presets" role="radiogroup" id="presets">
+            <label class="preset"><input type="radio" name="preset" value="archive" checked />
+              <span><b>Archive</b><small>Video copied untouched, lossless FLAC audio. Fastest. MKV, plays in VLC/mpv.</small></span></label>
+            <label class="preset"><input type="radio" name="preset" value="lossless" />
+              <span><b>Lossless</b><small>Pixel-identical re-encode, lossless audio. Large MKV.</small></span></label>
+            <label class="preset"><input type="radio" name="preset" value="youtube" />
+              <span><b>YouTube</b><small>High-quality H.264 MP4 that plays everywhere. Best for sharing.</small></span></label>
+          </div>
+          <p id="preset-note" class="muted small"></p>
+
+          <details class="advanced">
+            <summary>More options</summary>
+            <div class="grid2">
+              <label>Background audio
+                <select id="backing">
+                  <option value="auto">Automatic</option>
+                  <option value="pack_backing">Pack backing track</option>
+                  <option value="source_no_centre">My video, voices removed (5.1/7.1)</option>
+                  <option value="source_full">My video's full audio</option>
+                  <option value="none">None</option>
+                </select>
+              </label>
+              <label>Max height
+                <select id="max-height">
+                  <option value="">Keep original</option>
+                  <option value="2160">2160p (4K)</option>
+                  <option value="1440">1440p</option>
+                  <option value="1080">1080p</option>
+                  <option value="720">720p</option>
+                </select>
+              </label>
+              <label>Encoder (YouTube preset)
+                <select id="hw-encoder"><option value="">CPU (x264, best quality)</option></select>
+              </label>
+              <label>Dub volume <span id="dub-gain-val" class="muted">0 dB</span>
+                <input id="dub-gain" type="range" min="-12" max="12" step="0.5" value="0" />
+              </label>
+              <label>Background volume <span id="bg-gain-val" class="muted">0 dB</span>
+                <input id="bg-gain" type="range" min="-24" max="6" step="0.5" value="0" />
+              </label>
+            </div>
+          </details>
+        </div>
+
+        <!-- Step 3: render -->
+        <div class="card">
+          <h3><span class="step">3</span> Render</h3>
+          <div class="row">
+            <input id="output-path" type="text" />
+            <button id="pick-output">Save as…</button>
+          </div>
+          <div class="row">
+            <button id="render" class="primary">🎬 Render full scene</button>
+            <button id="cancel" class="ghost hidden">Cancel</button>
+          </div>
+          <div id="progress" class="progress hidden"><div id="progress-bar"></div><span id="progress-text"></span></div>
+          <div id="done" class="done hidden">
+            <p id="done-text"></p>
+            <ul id="done-warnings" class="warnings"></ul>
+            <div class="row">
+              <button id="open-output" class="secondary">▶ Play</button>
+              <button id="reveal-output" class="ghost">📁 Show in folder</button>
+            </div>
+          </div>
+          <p id="render-error" class="error hidden"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ffmpeg setup -->
+  <dialog id="ffmpeg-dialog">
+    <h2>Set up ffmpeg</h2>
+    <p>Choicer Splicer uses the free <b>ffmpeg</b> tool already on your PC to build videos. It isn't bundled, so you always choose and update it yourself.</p>
+    <p id="ffmpeg-current" class="muted small"></p>
+    <div class="stack">
+      <button id="ff-install" class="primary">Install ffmpeg for me (winget)</button>
+      <button id="ff-browse" class="secondary">Browse for ffmpeg.exe…</button>
+      <button id="ff-recheck" class="ghost">I installed it, check again</button>
+      <a href="#" id="ff-link" class="small">Download builds from gyan.dev</a>
+    </div>
+    <p id="ff-msg" class="small"></p>
+    <form method="dialog"><button class="ghost">Close</button></form>
+  </dialog>
+
+  <!-- Settings -->
+  <dialog id="settings-dialog">
+    <h2>Settings</h2>
+    <label>The Choicer Voicer game folder
+      <div class="row"><input id="set-game" type="text" readonly /><button id="set-game-pick">Browse…</button></div>
+      <small class="muted">Usually %APPDATA%\YeahMaybe\ChoicerVoicer\game. It's only ever read, never changed.</small>
+    </label>
+    <label>Save videos to
+      <div class="row"><input id="set-out" type="text" readonly /><button id="set-out-pick">Browse…</button></div>
+    </label>
+    <label>ffmpeg
+      <div class="row"><input id="set-ff" type="text" readonly /><button id="set-ff-pick">Change…</button></div>
+    </label>
+    <p id="set-about" class="muted small"></p>
+    <p id="set-msg" class="error small"></p>
+    <form method="dialog"><button class="primary">Done</button></form>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="main.js"></script>
+</body>
+</html>

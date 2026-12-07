@@ -1,0 +1,14 @@
+[package]
+name = "splicer-core"
+description = "Core engine for Choicer Splicer: finds The Choicer Voicer dubs and builds lossless ffmpeg renders."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+rustfft = "6"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

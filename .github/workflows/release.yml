@@ -1,0 +1,54 @@
+name: Release
+
+# Push a tag like v0.1.0 to build a draft GitHub release with:
+#   - ChoicerSplicer-<tag>-portable-x64.zip  (unzip and run, settings kept beside the exe)
+#   - Choicer Splicer_<version>_x64-setup.exe (NSIS installer)
+# ffmpeg is deliberately NOT included: the app uses the one installed on the user's PC.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build app and installer
+        run: npx tauri build
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
+          New-Item -ItemType Directory -Force dist/portable | Out-Null
+          Copy-Item target/release/choicer-splicer.exe "dist/portable/Choicer Splicer.exe"
+          Set-Content dist/portable/portable.txt "Portable mode: settings are kept in the 'data' folder next to the app. Delete this file to store them in %APPDATA% instead.`r`nChoicer Splicer needs ffmpeg installed on your PC (e.g. winget install Gyan.FFmpeg). The app can install it for you on first run."
+          Copy-Item LICENSE dist/portable/LICENSE.txt
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/ChoicerSplicer-$tag-portable-x64.zip"
+          Copy-Item target/release/bundle/nsis/*-setup.exe dist/
+          Get-ChildItem dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: choicer-splicer-windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+      - uses: softprops/action-gh-release@v2
+        if: github.ref_type == 'tag'
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*-setup.exe
