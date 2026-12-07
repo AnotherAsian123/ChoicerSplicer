@@ -289,8 +289,24 @@ impl Store {
     }
 }
 
+/// An HTTP client that trusts the operating system's certificates, so downloads also work
+/// behind antivirus HTTPS scanning or a company proxy. Every file is still checked against
+/// its SHA-256 from the manifest.
+fn agent() -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
+}
+
 fn fetch(url: &str) -> Result<Vec<u8>, DownloadError> {
-    let mut resp = ureq::get(url)
+    let mut resp = agent()
+        .get(url)
         .call()
         .map_err(|e| DownloadError::Http(e.to_string()))?;
     resp.body_mut()
@@ -314,7 +330,8 @@ fn download_file(
         std::fs::create_dir_all(dir)?;
     }
     let part = dest.with_extension("part");
-    let resp = ureq::get(url)
+    let resp = agent()
+        .get(url)
         .call()
         .map_err(|e| DownloadError::Http(e.to_string()))?;
     let mut reader = resp.into_body().into_reader();
