@@ -389,9 +389,18 @@ pub fn build_plan(
         ));
     }
 
+    // Dubs are mixed at full level over the backing, so loud moments can go past 0 dB.
+    // A look-ahead peak limiter catches only those peaks (no auto-levelling), and its
+    // latency compensation keeps every line on its exact sample.
+    let limiter = if ff.major == 0 || ff.major >= 6 {
+        ",alimiter=limit=0.794:attack=5:release=50:level=0:latency=1"
+    } else {
+        warnings.push("This ffmpeg is too old for the peak limiter; loud moments may clip.".into());
+        ""
+    };
     let _ = write!(
         g,
-        "{}amix=inputs={}:normalize=0:duration=first:dropout_transition=0[aout]",
+        "{}amix=inputs={}:normalize=0:duration=first:dropout_transition=0{limiter}[aout]",
         mix.concat(),
         mix.len()
     );

@@ -71,6 +71,10 @@ splicer-cli find   "<session folder>" "D:\Films\Movie.mkv" --hint 4300
 splicer-cli render "<session folder>" out.mp4 --preset youtube --film "D:\Films\Movie.mkv"
 ```
 
+`render` also takes `--backing auto|pack|nocentre|source|none` (`none` gives your voices alone), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`.
+
+The mix runs through a gentle peak limiter (−2 dBFS ceiling, no levelling), so loud moments where a dub sits on top of the music don't clip. It never shifts timing: every line still lands on its exact sample.
+
 ## Building from source
 
 Requirements: [Rust](https://rustup.rs) (stable), [Node.js](https://nodejs.org) 20+, and on Windows the "Desktop development with C++" build tools.
