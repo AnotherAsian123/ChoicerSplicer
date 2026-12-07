@@ -472,7 +472,12 @@ pub fn make_background(
     let bed = decode(ff, &job.source, rate, &bed_f, 2, job.start, job.duration)?;
     let ana = match ana_f {
         Some(f) => decode(ff, &job.source, rate, &f, 1, job.start, job.duration)?,
-        None => bed.chunks_exact(2).map(|c| 0.5 * (c[0] + c[1])).collect(),
+        None => bed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| 0.5 * (c[0] + c[1]))
+            .collect(),
     };
     let n = (bed.len() / 2).min(ana.len());
     if !progress("Loading the AI model", 0.0) {
