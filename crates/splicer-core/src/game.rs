@@ -255,6 +255,38 @@ fn find_backing(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The pack's original line clips (`<key>.mp3` etc. beside `<key>.txt`) with the pack times
+/// each one plays at. Used to rebuild the scene's sound when the pack video is silent.
+pub fn pack_line_clips(pack_dir: &Path) -> Vec<(PathBuf, Vec<f64>)> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(pack_dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = file_name(&p);
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            continue;
+        };
+        if stem.starts_with('_')
+            || !AUDIO_EXTS.iter().any(|x| x.eq_ignore_ascii_case(ext))
+            || !p.is_file()
+        {
+            continue;
+        }
+        let times = match pack_timestamps(pack_dir, stem) {
+            Some(v) if !v.is_empty() => v,
+            _ => match infer_timestamp_from_key(stem) {
+                Some(t) => vec![t],
+                None => continue,
+            },
+        };
+        out.push((p, times));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 /// Timestamps for one sample key from `<key>.ini` / `<key>.txt` in the pack.
 pub fn pack_timestamps(pack_dir: &Path, key: &str) -> Option<Vec<f64>> {
     for ext in ["ini", "txt", "cfg", "tres"] {
@@ -560,6 +592,14 @@ mod tests {
         assert_eq!(s.lines[0].timestamps, vec![3.5]);
         assert_eq!(s.lines[1].timestamps, vec![10.25]);
         assert_eq!(s.lines[1].timing_source.as_deref(), Some("filename"));
+        fs::write(pack.join("01_Tai Lung.mp3"), b"x").unwrap();
+        let clips = pack_line_clips(&pack);
+        assert_eq!(
+            clips.len(),
+            1,
+            "backing track must not count as a line: {clips:?}"
+        );
+        assert_eq!(clips[0].1, vec![3.5]);
         assert!(is_inside(&game.join("packs_voice/new/out.mkv"), &game));
         assert!(!is_inside(&tmp.path().join("out.mkv"), &game));
     }

@@ -342,12 +342,19 @@ async fn find_scene(
     let _guard = claim(&state)?;
     let ff = state.ff()?;
     let session = load_session(&state, &session_id)?;
-    let video = session
+    let pack = session
         .pack
-        .and_then(|p| p.video)
-        .ok_or("This recording's voice pack (or its dub_video) is missing.")?;
+        .ok_or("This recording's voice pack is missing.")?;
+    if pack.video.is_none() {
+        return Err("This recording's voice pack has no dub_video.".into());
+    }
     let cancel = state.cancel.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let video_duration = pack
+            .video
+            .as_ref()
+            .and_then(|v| ffmpeg::probe(&ff, v).duration);
+        let reference = align::Reference::from_pack(&pack, video_duration);
         let src = PathBuf::from(&source_path);
         let info = ffmpeg::probe(&ff, &src);
         let progress = |f: f64, stage: &str| {
@@ -362,7 +369,7 @@ async fn find_scene(
         };
         align::find_scene(
             &ff,
-            &video,
+            &reference,
             &src,
             &align::FindOptions {
                 hint,
@@ -431,9 +438,10 @@ async fn start_render(
                         },
                     );
                 };
+                let reference = align::Reference::from_pack(&pack, pack_info.duration);
                 let m = align::find_scene(
                     &ff,
-                    &video,
+                    &reference,
                     &path,
                     &align::FindOptions {
                         hint: None,
