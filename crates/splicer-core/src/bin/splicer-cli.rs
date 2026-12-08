@@ -92,14 +92,18 @@ fn main() {
             let root = game_root_for(&sdir, arg(&args, "--game"));
             let s = game::load_session(&root, &sdir);
             let pack = s.pack.unwrap_or_else(|| die("voice pack not found"));
-            let video = pack.video.unwrap_or_else(|| die("pack has no dub_video"));
+            let video = pack
+                .video
+                .clone()
+                .unwrap_or_else(|| die("pack has no dub_video"));
             let f = ff();
             let info = ffmpeg::probe(&f, &src);
+            let reference = align::Reference::from_pack(&pack, ffmpeg::probe(&f, &video).duration);
             let cancel = AtomicBool::new(false);
             let progress = |p: f64, stage: &str| eprint!("\r{stage}: {:>3.0}%   ", p * 100.0);
             let m = align::find_scene(
                 &f,
-                &video,
+                &reference,
                 &src,
                 &align::FindOptions {
                     hint: arg(&args, "--hint").and_then(|h| h.parse().ok()),
@@ -223,6 +227,7 @@ fn main() {
                 (render::SourceKind::PackVideo, None)
             };
             let pack_info = ffmpeg::probe(&f, &video);
+            let reference = align::Reference::from_pack(&pack, pack_info.duration);
             let source_info = source
                 .as_deref()
                 .map(|p| ffmpeg::probe(&f, p))
@@ -232,7 +237,7 @@ fn main() {
                 let progress = |p: f64, stage: &str| eprint!("\r{stage}: {:>3.0}%   ", p * 100.0);
                 let m = align::find_scene(
                     &f,
-                    &video,
+                    &reference,
                     src,
                     &align::FindOptions {
                         hint: arg(&args, "--hint").and_then(|h| h.parse().ok()),
@@ -263,7 +268,7 @@ fn main() {
                     |p: f64, _: &str| eprint!("\rLining up background: {:>3.0}%   ", p * 100.0);
                 let m = align::find_scene(
                     &f,
-                    &video,
+                    &reference,
                     &path,
                     &align::FindOptions {
                         hint: None,

@@ -16,7 +16,7 @@ use rustfft::num_complex::Complex32;
 use rustfft::FftPlanner;
 use serde::Serialize;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,7 +50,7 @@ pub struct SceneMatch {
 pub enum AlignError {
     #[error("could not run ffmpeg: {0}")]
     Spawn(#[from] std::io::Error),
-    #[error("the pack video has no usable audio to match against")]
+    #[error("this pack's video has no sound, and the pack has no backing track or original line clips to match against either. Use \"Pack video\" as the source instead")]
     NoReference,
     #[error("no audio could be read from your file")]
     NoSourceAudio,
@@ -360,6 +360,100 @@ fn stretch(x: &[f32], ratio: f64) -> Vec<f32> {
         .collect()
 }
 
+/// What the pack's scene sounds like, for matching against the user's file.
+///
+/// Normally the pack video's own soundtrack. Some packs ship a silent video (the game plays
+/// the backing track and the original line clips over it instead), so the soundtrack is then
+/// rebuilt from those: backing track plus every line clip at its `dub_timestamps`.
+#[derive(Debug, Clone, Default)]
+pub struct Reference {
+    pub video: Option<PathBuf>,
+    pub backing: Option<PathBuf>,
+    /// Original line clips and the pack times (s) each plays at.
+    pub lines: Vec<(PathBuf, Vec<f64>)>,
+    /// Pack video length (s), so a rebuilt soundtrack lasts as long as the video.
+    pub duration: Option<f64>,
+}
+
+impl Reference {
+    pub fn from_pack(pack: &crate::game::Pack, video_duration: Option<f64>) -> Self {
+        Reference {
+            video: pack.video.clone(),
+            backing: pack.backing.clone(),
+            lines: crate::game::pack_line_clips(&pack.dir),
+            duration: video_duration,
+        }
+    }
+
+    /// Just a media file's own audio (tests, or a source used as a reference).
+    pub fn file(p: &Path) -> Self {
+        Reference {
+            video: Some(p.to_path_buf()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Below this RMS (about -80 dBFS) a soundtrack counts as silent.
+const SILENT_RMS: f64 = 1e-4;
+
+fn usable(x: &[f32], rate: u32) -> bool {
+    if x.len() < rate as usize * 2 {
+        return false;
+    }
+    let e: f64 = x.iter().map(|&v| (v as f64) * (v as f64)).sum();
+    (e / x.len() as f64).sqrt() >= SILENT_RMS
+}
+
+/// Decodes the reference soundtrack at `rate`. Returns it and whether it had to be rebuilt.
+pub fn reference_audio(
+    ff: &FfmpegInfo,
+    r: &Reference,
+    rate: u32,
+    filter: &str,
+) -> Result<(Vec<f32>, bool), AlignError> {
+    if let Some(v) = &r.video {
+        let x = decode(ff, v, rate, filter, None, None)?;
+        if usable(&x, rate) {
+            return Ok((x, false));
+        }
+    }
+    let mut out: Vec<f32> = match &r.backing {
+        Some(b) => decode(ff, b, rate, filter, None, None)?,
+        None => Vec::new(),
+    };
+    // Line clips are decoded a few at a time; each is short.
+    for group in r.lines.chunks(8) {
+        let decoded: Vec<std::io::Result<Vec<f32>>> = std::thread::scope(|s| {
+            let hs: Vec<_> = group
+                .iter()
+                .map(|(p, _)| s.spawn(move || decode(ff, p, rate, filter, None, None)))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for ((_, times), clip) in group.iter().zip(decoded) {
+            let clip = clip?;
+            for &t in times {
+                let at = (t * rate as f64).round() as usize;
+                if out.len() < at + clip.len() {
+                    out.resize(at + clip.len(), 0.0);
+                }
+                for (o, c) in out[at..at + clip.len()].iter_mut().zip(&clip) {
+                    *o += c;
+                }
+            }
+        }
+    }
+    if let Some(d) = r.duration {
+        out.resize((d * rate as f64).round() as usize, 0.0);
+    }
+    if usable(&out, rate) {
+        Ok((out, true))
+    } else {
+        Err(AlignError::NoReference)
+    }
+}
+
 pub struct FindOptions<'a> {
     /// Rough location in the source (seconds) to search around first.
     pub hint: Option<f64>,
@@ -373,17 +467,14 @@ pub struct FindOptions<'a> {
 /// Locates the pack's scene in `source`.
 pub fn find_scene(
     ff: &FfmpegInfo,
-    pack_video: &Path,
+    reference: &Reference,
     source: &Path,
     opts: &FindOptions,
 ) -> Result<SceneMatch, AlignError> {
     let cancelled = || opts.cancel.load(Ordering::Relaxed);
     (opts.progress)(0.0, "Reading the pack's audio");
-    let ref_c = decode(ff, pack_video, COARSE_RATE, COARSE_FILTER, None, None)?;
-    let ref_f = decode(ff, pack_video, FINE_RATE, FINE_FILTER, None, None)?;
-    if ref_c.len() < COARSE_RATE as usize * 2 {
-        return Err(AlignError::NoReference);
-    }
+    let (ref_c, rebuilt) = reference_audio(ff, reference, COARSE_RATE, COARSE_FILTER)?;
+    let (ref_f, _) = reference_audio(ff, reference, FINE_RATE, FINE_FILTER)?;
     let pack_len = ref_f.len() as f64 / FINE_RATE as f64;
 
     // ---- Coarse ----
@@ -461,6 +552,12 @@ pub fn find_scene(
     let mut offset = src_needle_t - needle_t * ratio0;
     let mut ratio = ratio0;
     let mut warnings = Vec::new();
+    if rebuilt {
+        warnings.push(
+            "This pack's video has no sound, so the scene was matched using its backing track and original lines instead."
+                .into(),
+        );
+    }
     if hit.score < GOOD_SCORE {
         warnings.push(format!(
             "Weak match ({:.0}% similar). Please check the preview before rendering.",
@@ -596,6 +693,50 @@ mod tests {
                 (s as f32 / u32::MAX as f32) - 0.5
             })
             .collect()
+    }
+
+    /// A pack whose video is silent is matched from its backing track plus line clips.
+    #[test]
+    fn rebuilds_reference_from_backing_and_lines() {
+        let Some(ff) = crate::ffmpeg::locate(None) else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let gen = |args: &str, out: &str| {
+            let ok = command(&ff.ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", args])
+                .arg(tmp.path().join(out))
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "ffmpeg failed making {out}");
+        };
+        gen("anullsrc=r=44100:cl=stereo:d=6", "silent.wav");
+        gen("anoisesrc=c=pink:a=0.1:d=6:r=44100", "backing.wav");
+        gen("sine=f=600:d=1:r=44100", "line.wav");
+        let silent = Reference::file(&tmp.path().join("silent.wav"));
+        assert!(matches!(
+            reference_audio(&ff, &silent, FINE_RATE, FINE_FILTER),
+            Err(AlignError::NoReference)
+        ));
+        let r = Reference {
+            backing: Some(tmp.path().join("backing.wav")),
+            lines: vec![(tmp.path().join("line.wav"), vec![2.0])],
+            duration: Some(6.0),
+            ..silent
+        };
+        let (x, rebuilt) = reference_audio(&ff, &r, FINE_RATE, "anull").unwrap();
+        assert!(rebuilt);
+        assert_eq!(x.len(), 6 * FINE_RATE as usize);
+        // The tone sits on top of the noise from 2 s to 3 s only.
+        let rms = |a: f64, b: f64| {
+            let s = &x[(a * FINE_RATE as f64) as usize..(b * FINE_RATE as f64) as usize];
+            (s.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / s.len() as f64).sqrt()
+        };
+        assert!(rms(2.1, 2.9) > rms(0.5, 1.5) * 2.0);
+        let r = Reference { backing: None, ..r };
+        assert!(reference_audio(&ff, &r, FINE_RATE, "anull").unwrap().1);
     }
 
     #[test]
