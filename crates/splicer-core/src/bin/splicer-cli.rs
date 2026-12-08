@@ -5,9 +5,16 @@
 //! splicer-cli find  <SESSION_DIR> <FILM_OR_CLIP> [--hint SECONDS] [--game GAME_DIR]
 //! splicer-cli render <SESSION_DIR> <OUTPUT> [--preset archive|lossless|youtube]
 //!                    [--film FILE | --clip FILE] [--hint SECONDS] [--game GAME_DIR] [--ffmpeg PATH]
+//!                    [--backing auto|pack|nocentre|source|custom|ai|aicentre|none]
+//!                    [--model tiger-dnr|bandit-v2] [--cpu]
+//! splicer-cli models [download ID | remove ID]
+//! splicer-cli separate <INPUT> <OUTPUT.wav> [--model ID] [--centre] [--start S] [--length S] [--cpu]
 //! ```
+//!
+//! The AI models live in `%LOCALAPPDATA%\ChoicerSplicer\ai` (override with `--models DIR`);
+//! `ORT_DYLIB_PATH` points at an ONNX Runtime library instead of the downloaded one.
 
-use splicer_core::{align, ffmpeg, game, render, run};
+use splicer_core::{align, ffmpeg, game, models, render, run, separate};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -29,6 +36,24 @@ fn game_root_for(session_dir: &Path, explicit: Option<String>) -> PathBuf {
         .map(Path::to_path_buf)
         .or_else(game::detect_game_root)
         .expect("couldn't work out the game folder; pass --game")
+}
+
+fn store(args: &[String]) -> models::Store {
+    arg(args, "--models")
+        .map(models::Store::new)
+        .unwrap_or_else(models::Store::default_location)
+}
+
+fn model_of(args: &[String], store: &models::Store) -> models::ModelInfo {
+    let id = arg(args, "--model").unwrap_or_else(|| models::DEFAULT_MODEL.into());
+    store
+        .model(&id)
+        .unwrap_or_else(|| die(format!("unknown model {id}")))
+}
+
+fn sep_progress(stage: &str, f: f64) -> bool {
+    eprint!("\r{stage}: {:>3.0}%   ", f * 100.0);
+    true
 }
 
 fn die(msg: impl std::fmt::Display) -> ! {
@@ -98,6 +123,80 @@ fn main() {
             for w in m.warnings {
                 println!("note: {w}");
             }
+        }
+        Some("models") => {
+            let st = store(&args);
+            match (args.get(1).map(String::as_str), args.get(2)) {
+                (Some("download"), Some(id)) => {
+                    st.download(id, &mut |label, d, t| {
+                        eprint!(
+                            "\r{label}: {:.1} / {:.1} MB   ",
+                            d as f64 / 1e6,
+                            t as f64 / 1e6
+                        );
+                        true
+                    })
+                    .unwrap_or_else(|e| die(e));
+                    eprintln!("\nDone.");
+                }
+                (Some("remove"), Some(id)) => st.remove(id).unwrap_or_else(|e| die(e)),
+                _ => {
+                    println!("Models folder: {}", st.root.display());
+                    println!(
+                        "Runtime: {}",
+                        st.runtime_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "not downloaded".into())
+                    );
+                    for m in st.status() {
+                        println!(
+                            "{:<10} {:<26} {}",
+                            m.info.id,
+                            m.info.name,
+                            if m.installed {
+                                "installed"
+                            } else {
+                                "not downloaded"
+                            }
+                        );
+                    }
+                }
+            }
+        }
+        Some("separate") => {
+            let input = PathBuf::from(args.get(1).unwrap_or_else(|| die("missing INPUT")));
+            let out = PathBuf::from(args.get(2).unwrap_or_else(|| die("missing OUTPUT.wav")));
+            let f = ff();
+            let st = store(&args);
+            let model = model_of(&args, &st);
+            let info = ffmpeg::probe(&f, &input);
+            let job = separate::SepJob {
+                source: input,
+                start: arg(&args, "--start").and_then(|v| v.parse().ok()),
+                duration: arg(&args, "--length").and_then(|v| v.parse().ok()),
+                channels: info.audio_channels.unwrap_or(2),
+                mode: if args.iter().any(|a| a == "--centre") {
+                    separate::SepMode::Centre
+                } else {
+                    separate::SepMode::Mid
+                },
+            };
+            let t = std::time::Instant::now();
+            let bg = separate::make_background(
+                &f,
+                &st,
+                &model,
+                !args.iter().any(|a| a == "--cpu"),
+                &job,
+                &mut sep_progress,
+            )
+            .unwrap_or_else(|e| die(e));
+            std::fs::copy(&bg, &out).unwrap_or_else(|e| die(e));
+            eprintln!(
+                "\nWrote {} in {:.1}s",
+                out.display(),
+                t.elapsed().as_secs_f64()
+            );
         }
         Some("render") => {
             let sdir = PathBuf::from(args.get(1).unwrap_or_else(|| die("missing SESSION_DIR")));
@@ -207,6 +306,8 @@ fn main() {
                     Some("pack") => render::BackingChoice::PackBacking,
                     Some("nocentre") => render::BackingChoice::SourceNoCentre,
                     Some("source") => render::BackingChoice::SourceFull,
+                    Some("ai") => render::BackingChoice::AiVoices,
+                    Some("aicentre") => render::BackingChoice::AiCentre,
                     Some("none") => render::BackingChoice::None,
                     Some(b) => die(format!("unknown backing {b}")),
                 },
@@ -222,7 +323,36 @@ fn main() {
                     })
                     .unwrap_or(render::DEFAULT_DUCK_DB),
                 custom_backing,
+                ai_backing: None,
             };
+            let mut req = req;
+            if req.backing.is_ai() {
+                let st = store(&args);
+                let model = model_of(&args, &st);
+                let (source, start, duration) = render::ai_span(&req).unwrap_or_else(|e| die(e));
+                let job = separate::SepJob {
+                    source,
+                    start,
+                    duration,
+                    channels: req.source_info.audio_channels.unwrap_or(2),
+                    mode: if req.backing == render::BackingChoice::AiCentre {
+                        separate::SepMode::Centre
+                    } else {
+                        separate::SepMode::Mid
+                    },
+                };
+                let bg = separate::make_background(
+                    &f,
+                    &st,
+                    &model,
+                    !args.iter().any(|a| a == "--cpu"),
+                    &job,
+                    &mut sep_progress,
+                )
+                .unwrap_or_else(|e| die(e));
+                eprintln!();
+                req.ai_backing = Some(bg);
+            }
             let script =
                 std::env::temp_dir().join(format!("choicer-splicer-{}.txt", std::process::id()));
             let plan =

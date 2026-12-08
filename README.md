@@ -26,6 +26,14 @@ The Choicer Voicer saves each dubbed line as its own WAV file and never saves a 
 - **Keeps your voice on top:**
   - **Ducking.** The background dips (10 dB by default, adjustable or off) while each of your lines plays, with short fades in and out. Lines close together share one dip, so the music doesn't bob up and down between them.
   - **Removes the original voices** when your film has 5.1/7.1 audio, by dropping the centre (dialogue) channel. It uses the pack's backing track when there is one.
+  - **AI voice removal (optional download).** *More options → Background audio → Remove voices with AI* takes the original dialogue out of any video while keeping the music and sound effects. For 5.1/7.1 films, *centre channel cleaned by AI* runs the AI on the centre channel only and keeps every other channel untouched, which usually sounds best. Two models, both run entirely on your PC:
+
+    | Model | Download | Notes | Licence |
+    |---|---|---|---|
+    | **TIGER-DnR** (default) | about 22 MB | Small and quick | Apache-2.0 |
+    | **Bandit v2** | about 84 MB | Trained on films in 30+ languages; slower, usually cleaner | CC BY-SA 4.0 |
+
+    The app downloads the model you pick, plus the ONNX Runtime library it runs on (about 37 MB, once), from this project's [`models-v1` release](https://github.com/AnotherAsian123/ChoicerSplicer/releases/tag/models-v1) and checks every file's SHA-256. It uses your graphics card through DirectML when it can and falls back to the processor. The first render of a scene takes a few minutes on a processor; the result is kept, so re-rendering is instant. See [`tools/models`](tools/models) for how the models are converted.
   - **Your own background file.** Make a voices-removed version of the scene once (for example with [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui)) and choose it under *More options → Background audio*. It can be cut from the scene, the pack video or the whole film: Choicer Splicer lines it up with the scene automatically.
 - **Lightweight**: a single small exe built with [Tauri 2](https://tauri.app). Video is never loaded into memory, and scene finding reads only the audio.
 - **Portable**: unzip and run. No installer needed.
@@ -74,7 +82,7 @@ splicer-cli find   "<session folder>" "D:\Films\Movie.mkv" --hint 4300
 splicer-cli render "<session folder>" out.mp4 --preset youtube --film "D:\Films\Movie.mkv"
 ```
 
-`render` also takes `--backing auto|pack|nocentre|source|custom|none` (`none` gives your voices alone), `--background FILE` (your own voices-removed background, lined up automatically), `--duck DB` (how far the background dips under each line, default 10, `0` to turn it off), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`.
+`render` also takes `--backing auto|pack|nocentre|source|custom|ai|aicentre|none` (`none` gives your voices alone), `--background FILE` (your own voices-removed background, lined up automatically), `--duck DB` (how far the background dips under each line, default 10, `0` to turn it off), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`. With `ai`/`aicentre`, `--model tiger-dnr|bandit-v2` picks the model and `--cpu` skips the graphics card. `splicer-cli models download tiger-dnr` fetches a model, and `splicer-cli separate IN OUT.wav [--centre]` writes a voices-removed WAV on its own.
 
 The mix runs through a gentle peak limiter (−2 dBFS ceiling, no levelling), so loud moments where a dub sits on top of the music don't clip. It never shifts timing: every line still lands on its exact sample.
 
@@ -97,4 +105,4 @@ Use the **YouTube** preset. Clips from films and TV often trigger Content ID cla
 
 ## Licence
 
-[MIT](LICENSE). Choicer Splicer is a fan-made tool and is not affiliated with YeahMaybe or The Choicer Voicer. ffmpeg is a separate program installed by the user and is not distributed with this project.
+[MIT](LICENSE). Choicer Splicer is a fan-made tool and is not affiliated with YeahMaybe or The Choicer Voicer. ffmpeg is a separate program installed by the user and is not distributed with this project. The optional AI models keep their own licences: TIGER-DnR (Apache-2.0, Xu, Li, Chen and Hu) and Bandit v2 (weights CC BY-SA 4.0, Watcharasupat, Wu and Orife); the ONNX conversions are shared under the same terms.

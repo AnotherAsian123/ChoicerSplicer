@@ -2,7 +2,7 @@
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use splicer_core::{align, ffmpeg, game, render, run};
+use splicer_core::{align, ffmpeg, game, models, render, run, separate};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,9 @@ struct Settings {
     ffmpeg_path: Option<String>,
     game_root: Option<String>,
     output_dir: Option<String>,
+    /// AI voice removal: chosen model and whether to try the graphics card.
+    ai_model: Option<String>,
+    ai_gpu: Option<bool>,
 }
 
 struct AppState {
@@ -26,6 +29,7 @@ struct AppState {
     ffmpeg: Mutex<Option<ffmpeg::FfmpegInfo>>,
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
+    store: models::Store,
 }
 
 fn exe_dir() -> PathBuf {
@@ -127,6 +131,18 @@ struct RenderArgs {
     backing_gain_db: Option<f64>,
     duck_db: Option<f64>,
     custom_backing_path: Option<String>,
+    ai_model: Option<String>,
+    ai_gpu: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct AiStatus {
+    models: Vec<models::ModelStatus>,
+    runtime_installed: bool,
+    selected: String,
+    gpu: bool,
+    cache_mb: f64,
+    folder: String,
 }
 
 #[derive(Serialize)]
@@ -381,6 +397,13 @@ async fn start_render(
         .clone()
         .ok_or("The voice pack has no dub_video.")?;
     let cancel = state.cancel.clone();
+    let store = state.store.clone();
+    if args.backing.is_ai() {
+        let mut st = state.settings.lock().unwrap();
+        st.ai_model = args.ai_model.clone();
+        st.ai_gpu = args.ai_gpu;
+    }
+    state.save();
     let output = PathBuf::from(&args.output_path);
     if let Some(dir) = output.parent() {
         std::fs::create_dir_all(dir)
@@ -457,7 +480,54 @@ async fn start_render(
                 .unwrap_or(render::DEFAULT_DUCK_DB)
                 .clamp(0.0, 40.0),
             custom_backing,
+            ai_backing: None,
         };
+        let mut req = req;
+        if req.backing.is_ai() {
+            let model_id = args
+                .ai_model
+                .clone()
+                .unwrap_or_else(|| models::DEFAULT_MODEL.into());
+            let model = store
+                .model(&model_id)
+                .ok_or_else(|| format!("Unknown AI model {model_id}."))?;
+            let (source, start, duration) = render::ai_span(&req).map_err(|e| e.to_string())?;
+            let job = separate::SepJob {
+                source,
+                start,
+                duration,
+                channels: req.source_info.audio_channels.unwrap_or(2),
+                mode: if req.backing == render::BackingChoice::AiCentre {
+                    separate::SepMode::Centre
+                } else {
+                    separate::SepMode::Mid
+                },
+            };
+            let mut progress = |stage: &str, f: f64| {
+                let _ = app.emit(
+                    "progress",
+                    Progress {
+                        task: "render",
+                        fraction: f,
+                        stage: stage.to_string(),
+                    },
+                );
+                !cancel.load(Ordering::SeqCst)
+            };
+            let bg = separate::make_background(
+                &ff,
+                &store,
+                &model,
+                args.ai_gpu.unwrap_or(true),
+                &job,
+                &mut progress,
+            )
+            .map_err(|e| match e {
+                separate::SepError::Cancelled => "cancelled".to_string(),
+                e => format!("Couldn't remove the voices: {e}"),
+            })?;
+            req.ai_backing = Some(bg);
+        }
         let script = temp_file("graph", "txt");
         let plan =
             render::build_plan(&req, &ff, &script, Some(&root)).map_err(|e| e.to_string())?;
@@ -480,6 +550,94 @@ async fn start_render(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn ai_status_of(state: &AppState) -> AiStatus {
+    let s = state.settings.lock().unwrap().clone();
+    AiStatus {
+        models: state.store.status(),
+        runtime_installed: state.store.runtime_path().is_some(),
+        selected: s
+            .ai_model
+            .filter(|m| models::catalogue().iter().any(|c| &c.id == m))
+            .unwrap_or_else(|| models::DEFAULT_MODEL.into()),
+        gpu: s.ai_gpu.unwrap_or(true),
+        cache_mb: state.store.cache_size() as f64 / 1e6,
+        folder: state.store.root.to_string_lossy().into_owned(),
+    }
+}
+
+#[tauri::command]
+fn ai_status(state: State<AppState>) -> AiStatus {
+    ai_status_of(&state)
+}
+
+#[tauri::command]
+fn ai_select(state: State<AppState>, model: String, gpu: bool) -> AiStatus {
+    {
+        let mut s = state.settings.lock().unwrap();
+        s.ai_model = Some(model);
+        s.ai_gpu = Some(gpu);
+    }
+    state.save();
+    ai_status_of(&state)
+}
+
+#[tauri::command]
+async fn ai_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model: String,
+) -> Result<AiStatus, String> {
+    let _guard = claim(&state)?;
+    let store = state.store.clone();
+    let cancel = state.cancel.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        store.download(&model, &mut |label, done, total| {
+            let _ = app.emit(
+                "progress",
+                Progress {
+                    task: "ai-download",
+                    fraction: if total > 0 {
+                        done as f64 / total as f64
+                    } else {
+                        0.0
+                    },
+                    stage: format!(
+                        "{label} ({:.0} of {:.0} MB)",
+                        done as f64 / 1e6,
+                        total as f64 / 1e6
+                    ),
+                },
+            );
+            !cancel.load(Ordering::SeqCst)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| match e {
+        models::DownloadError::Cancelled => "cancelled".to_string(),
+        e => e.to_string(),
+    })?;
+    Ok(ai_status_of(&state))
+}
+
+#[tauri::command]
+fn ai_remove(state: State<AppState>, model: String) -> Result<AiStatus, String> {
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("Wait for the current job to finish first.".into());
+    }
+    state.store.remove(&model).map_err(|e| e.to_string())?;
+    Ok(ai_status_of(&state))
+}
+
+#[tauri::command]
+fn ai_clear_cache(state: State<AppState>) -> Result<AiStatus, String> {
+    if state.busy.load(Ordering::SeqCst) {
+        return Err("Wait for the current job to finish first.".into());
+    }
+    state.store.clear_cache().map_err(|e| e.to_string())?;
+    Ok(ai_status_of(&state))
 }
 
 #[tauri::command]
@@ -599,6 +757,16 @@ pub fn run() {
                 }
             }
             let ff = ffmpeg::locate(settings.ffmpeg_path.as_deref().map(Path::new));
+            // AI models: beside the app in portable mode, else in the local (not roaming)
+            // app-data folder since they're large.
+            let store = if portable {
+                models::Store::new(exe_dir().join("data").join("ai"))
+            } else {
+                app.path()
+                    .app_local_data_dir()
+                    .map(|d| models::Store::new(d.join("ai")))
+                    .unwrap_or_else(|_| models::Store::default_location())
+            };
             app.manage(AppState {
                 settings: Mutex::new(settings),
                 settings_file,
@@ -606,6 +774,7 @@ pub fn run() {
                 ffmpeg: Mutex::new(ff),
                 cancel: Arc::new(AtomicBool::new(false)),
                 busy: AtomicBool::new(false),
+                store,
             });
             Ok(())
         })
@@ -624,7 +793,12 @@ pub fn run() {
             install_ffmpeg,
             open_path,
             reveal_path,
-            open_url
+            open_url,
+            ai_status,
+            ai_select,
+            ai_download,
+            ai_remove,
+            ai_clear_cache
         ])
         .run(tauri::generate_context!())
         .expect("error while running Choicer Splicer");

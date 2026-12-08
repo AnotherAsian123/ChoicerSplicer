@@ -114,8 +114,10 @@
                 <select id="backing">
                   <option value="auto">Automatic</option>
                   <option value="pack_backing">Pack backing track</option>
+                  <option value="ai_voices">Remove voices with AI</option>
+                  <option value="ai_centre">My video, centre channel cleaned by AI (5.1/7.1)</option>
+                  <option value="source_no_centre">My video, centre channel dropped (5.1/7.1)</option>
                   <option value="custom">My background file (voices removed)</option>
-                  <option value="source_no_centre">My video, voices removed (5.1/7.1)</option>
                   <option value="source_full">My video's full audio</option>
                   <option value="none">None</option>
                 </select>
@@ -141,6 +143,14 @@
               <label>Background volume <span id="bg-gain-val" class="muted">0 dB</span>
                 <input id="bg-gain" type="range" min="-24" max="6" step="0.5" value="0" />
               </label>
+            </div>
+            <div id="ai-panel" class="ai-panel hidden">
+              <p id="ai-mode-note" class="muted small"></p>
+              <div id="ai-models" class="ai-models" role="radiogroup"></div>
+              <label class="check"><input id="ai-gpu" type="checkbox" checked /> Use my graphics card when possible (DirectML). Falls back to the processor automatically.</label>
+              <div id="ai-progress" class="progress hidden"><div id="ai-progress-bar" class="bar"></div><span id="ai-progress-text"></span></div>
+              <button id="ai-cancel" class="ghost hidden">Cancel download</button>
+              <p class="muted small">Models are optional downloads and run entirely on your PC. The first render with a model takes a few minutes; the result is kept, so re-rendering the same scene is instant. <span id="ai-cache"></span></p>
             </div>
             <div id="custom-bg" class="hidden">
               <div class="row">
