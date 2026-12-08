@@ -16,6 +16,7 @@ const state = {
   match: null,          // { offset, ratio, start, end, confidence, warnings }
   busy: null,           // "find" | "render" | null
   lastOutput: null,
+  recalled: null,       // what was last used for the selected dub's pack (files + line-up)
 };
 
 // ---------- utilities ----------
@@ -66,11 +67,13 @@ async function refreshStatus() {
     pill.className = "pill bad";
   }
   const hw = $("hw-encoder");
+  const chosen = hw.value;
   hw.length = 1;
   for (const enc of s.ffmpeg?.hw_encoders ?? []) {
     const label = { h264_nvenc: "NVIDIA (NVENC)", h264_qsv: "Intel (Quick Sync)", h264_amf: "AMD (AMF)" }[enc] || enc;
     hw.add(new Option(label, enc));
   }
+  if ([...hw.options].some((o) => o.value === chosen)) hw.value = chosen;
   return s;
 }
 
@@ -128,9 +131,26 @@ function fillSettings() {
   $("set-out").value = s.output_dir || "";
   $("set-ff").value = s.ffmpeg?.ffmpeg || "not found";
   $("set-about").textContent = `Choicer Splicer ${s.version}${s.portable ? " · portable mode (settings kept beside the app)" : ""} · MIT licence`;
+  $("set-remember").textContent = s.remembers
+    ? "Your last render's choices, files and save folder are remembered and used as the starting point next time."
+    : "Nothing remembered yet. Your choices are saved each time you render.";
+  $("set-forget").disabled = !s.remembers;
   $("set-msg").textContent = "";
 }
-$("open-settings").onclick = () => { fillSettings(); $("settings-dialog").showModal(); };
+$("open-settings").onclick = async () => {
+  try { await refreshStatus(); } catch { /* show what we have */ }
+  fillSettings();
+  $("settings-dialog").showModal();
+};
+$("set-forget").onclick = async () => {
+  try {
+    await invoke("forget_remembered");
+    state.recalled = null;
+    resetChoices();
+    await refreshStatus(); fillSettings();
+    toast("Forgot your last render settings");
+  } catch (e) { $("set-msg").textContent = errText(e); }
+};
 $("set-game-pick").onclick = async () => {
   const p = await dialog.open({ directory: true, title: "Choose The Choicer Voicer's game folder" });
   if (!p) return;
@@ -148,6 +168,91 @@ $("set-out-pick").onclick = async () => {
   } catch (e) { $("set-msg").textContent = errText(e); }
 };
 $("set-ff-pick").onclick = () => { $("settings-dialog").close(); openFfmpegDialog(); };
+
+// ---------- remembered settings ----------
+// The app remembers the choices from your last render (see src-tauri/src/remember.rs) and
+// starts with them. Values it doesn't recognise any more are simply skipped.
+function setRadio(name, value) {
+  const r = [...document.querySelectorAll(`input[name="${name}"]`)].find((x) => x.value === value);
+  if (!r || r.disabled) return;
+  r.checked = true;
+  r.dispatchEvent(new Event("change"));
+}
+function setSelect(id, value) {
+  const el = $(id);
+  if (value == null || ![...el.options].some((o) => o.value === String(value))) return;
+  el.value = String(value);
+  el.dispatchEvent(new Event("change"));
+}
+function setRange(id, value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return;
+  $(id).value = String(value);
+  $(id).dispatchEvent(new Event("input"));
+}
+
+async function restoreLast() {
+  let last;
+  try { last = await invoke("recall_last"); } catch { return; }
+  if (!last) return;
+  if (last.source_kind) setRadio("source", last.source_kind);
+  if (last.preset) setRadio("preset", last.preset);
+  setSelect("backing", last.backing);
+  if (last.max_height != null) setSelect("max-height", last.max_height === 0 ? "" : last.max_height);
+  setSelect("hw-encoder", last.hw_encoder);
+  setRange("duck", last.duck_db);
+  setRange("dub-gain", last.dub_gain_db);
+  setRange("bg-gain", last.backing_gain_db);
+}
+
+/** Puts every choice back to how the app ships. */
+function resetChoices() {
+  for (const name of ["source", "preset"]) {
+    const r = [...document.querySelectorAll(`input[name="${name}"]`)].find((x) => x.defaultChecked);
+    if (r) setRadio(name, r.value);
+  }
+  for (const id of ["backing", "max-height", "hw-encoder"]) {
+    const el = $(id);
+    const def = [...el.options].find((o) => o.defaultSelected) ?? el.options[0];
+    setSelect(id, def.value);
+  }
+  for (const id of ["duck", "dub-gain", "bg-gain"]) setRange(id, Number($(id).defaultValue));
+}
+
+/** Brings back the line-up from last time if the chosen video is the file it was made for. */
+function restoreRecalledMatch() {
+  const rec = state.recalled;
+  const a = rec?.alignment;
+  if (!a || state.match || state.sourceKind === "pack_video" || state.sourcePath !== rec.source_path) return;
+  state.match = {
+    offset: a.offset, ratio: a.ratio, start: a.start, end: a.end, confidence: a.confidence,
+    warnings: ["Lined up the last time you used this file. Press Find again if it looks off."],
+  };
+  $("offset").value = a.offset.toFixed(3);
+}
+
+/** Keeps the current line-up (including fine-tuning) as this dub's recalled one. */
+function keepMatchLocally() {
+  const m = state.match;
+  if (!m || !state.sourcePath) return;
+  state.recalled = {
+    ...(state.recalled ?? {}),
+    source_path: state.sourcePath,
+    alignment: { offset: m.offset, ratio: m.ratio, start: m.start, end: m.end, confidence: m.confidence },
+  };
+}
+
+/** Fills in the video, background file and line-up last used for this dub's pack. */
+async function recallPack(s) {
+  state.recalled = null;
+  let rec = null;
+  try { rec = await invoke("recall_pack", { packRel: s.pack_rel }); } catch { return; }
+  if (!rec || state.current?.id !== s.id) return;
+  state.recalled = rec;
+  if (rec.custom_backing_path) $("custom-bg-path").value = rec.custom_backing_path;
+  if (rec.source_path && rec.source_path !== state.sourcePath) await useSource(rec.source_path);
+  if (rec.source_kind && rec.source_kind !== state.sourceKind) setRadio("source", rec.source_kind);
+  restoreRecalledMatch();
+}
 
 // ---------- sessions ----------
 const STATUS_TEXT = {
@@ -229,6 +334,8 @@ async function selectSession(s) {
   if (s.pack?.video && state.status.ffmpeg) {
     invoke("thumbnail", { path: s.pack.video, at: 3.0 }).then((u) => { if (state.current?.id === s.id) $("thumb").src = u; }).catch(() => {});
   }
+  await recallPack(s);
+  if (state.current?.id !== s.id) return;
   updateMatchUI();
   updatePresetAvailability();
   await suggestOutput();
@@ -239,6 +346,7 @@ document.querySelectorAll('input[name="source"]').forEach((r) =>
   r.addEventListener("change", () => {
     state.sourceKind = r.value;
     state.match = null;
+    restoreRecalledMatch();
     show($("own-source"), r.value !== "pack_video");
     show($("hint-row"), r.value === "film");
     $("find-scene").textContent = r.value === "film" ? "🔍 Find the scene" : "🎯 Line up my clip";
@@ -255,8 +363,14 @@ $("pick-source").onclick = async () => {
     filters: [{ name: "Video", extensions: ["mkv", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "wmv", "ogv"] }, { name: "All files", extensions: ["*"] }],
   });
   if (!p) return;
+  await useSource(p);
+};
+
+async function useSource(p) {
   state.sourcePath = p;
+  state.sourceInfo = null;
   state.match = null;
+  restoreRecalledMatch();
   $("source-path").value = p;
   $("source-info").textContent = "Reading file…";
   updateMatchUI();
@@ -273,7 +387,7 @@ $("pick-source").onclick = async () => {
     $("source-info").textContent = bits.join(" · ");
   } catch (e) { $("source-info").textContent = errText(e); }
   updatePresetAvailability();
-};
+}
 
 $("find-scene").onclick = async () => {
   if (!state.current || !state.sourcePath) return toast("Choose your video file first.");
@@ -284,6 +398,7 @@ $("find-scene").onclick = async () => {
   try {
     const m = await invoke("find_scene", { sessionId: state.current.id, sourcePath: state.sourcePath, hint });
     state.match = m;
+    keepMatchLocally();
     $("offset").value = m.offset.toFixed(3);
     updateMatchUI();
     toast(m.confidence > 0.5 ? "Found it! 🎯" : "Found a likely match. Please check it.");
@@ -312,6 +427,7 @@ function setOffset(v) {
   state.match.offset = v;
   state.match.start = Math.max(0, v);
   state.match.end = v + len;
+  keepMatchLocally();
   $("offset").value = v.toFixed(3);
   updateMatchUI();
 }
@@ -522,6 +638,9 @@ $("render").onclick = async () => {
         custom_backing_path: $("backing").value === "custom" ? $("custom-bg-path").value : null,
         ai_model: isAi() ? selectedAiModel() : null,
         ai_gpu: $("ai-gpu").checked,
+        match_start: state.match?.start ?? null,
+        match_end: state.match?.end ?? null,
+        match_confidence: state.match?.confidence ?? null,
       },
     });
     state.lastOutput = r.output;
@@ -531,6 +650,7 @@ $("render").onclick = async () => {
     for (const w of r.warnings) { const li = document.createElement("li"); li.textContent = w; ul.append(li); }
     show($("done"));
     $("done").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    await refreshStatus();
     await suggestOutput();
   } catch (e) {
     const msg = errText(e);
@@ -571,6 +691,7 @@ listen("progress", (e) => {
 (async function boot() {
   const s = await refreshStatus();
   await refreshAi();
+  await restoreLast();
   await loadSessions();
   if (!s.ffmpeg) openFfmpegDialog();
 })();
