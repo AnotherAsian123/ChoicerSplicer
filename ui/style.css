@@ -148,7 +148,8 @@ dialog {
   padding: 22px; width: min(560px, 92vw);
 }
 dialog::backdrop { background: rgba(0,0,0,.55); backdrop-filter: blur(3px); }
-dialog label { display: flex; flex-direction: column; gap: 4px; margin: 12px 0; font-size: 13px; }
+dialog label, dialog .field { display: flex; flex-direction: column; gap: 4px; margin: 12px 0; font-size: 13px; }
+.grow { flex: 1; }
 dialog form { margin-top: 14px; display: flex; justify-content: flex-end; }
 .stack { display: flex; flex-direction: column; gap: 8px; margin: 14px 0; }
 a { color: var(--accent); }

@@ -1,5 +1,7 @@
 //! Tauri shell for Choicer Splicer. All real work lives in `splicer-core`.
 
+mod remember;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use splicer_core::{align, ffmpeg, game, models, render, run, separate};
@@ -20,6 +22,8 @@ struct Settings {
     /// AI voice removal: chosen model and whether to try the graphics card.
     ai_model: Option<String>,
     ai_gpu: Option<bool>,
+    /// The last splice settings, restored when the app opens (see `remember.rs`).
+    remembered: remember::Memory,
 }
 
 struct AppState {
@@ -47,15 +51,20 @@ fn portable_marker() -> bool {
 }
 
 impl AppState {
+    /// Writes `settings.json` via a temporary file, so a crash or full disk mid-write never
+    /// leaves a half-written file that would lose every setting.
     fn save(&self) {
         let s = self.settings.lock().unwrap().clone();
+        let Ok(bytes) = serde_json::to_vec_pretty(&s) else {
+            return;
+        };
         if let Some(dir) = self.settings_file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(
-            &self.settings_file,
-            serde_json::to_vec_pretty(&s).unwrap_or_default(),
-        );
+        let tmp = self.settings_file.with_extension("json.tmp");
+        if std::fs::write(&tmp, bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.settings_file);
+        }
     }
 
     fn ff(&self) -> Result<ffmpeg::FfmpegInfo, String> {
@@ -87,6 +96,25 @@ impl AppState {
     }
 }
 
+/// True if files can be created in `dir` (it is created if needed). A portable copy unzipped
+/// somewhere read-only, such as Program Files, can't keep its settings beside the exe.
+fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-test");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
+/// The serde name of a core enum value, e.g. `Preset::Youtube` -> `"youtube"`.
+fn enum_name<T: Serialize>(v: &T) -> Option<String> {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+}
+
 fn default_output_dir() -> PathBuf {
     let base = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -106,6 +134,8 @@ struct Status {
     portable: bool,
     windows: bool,
     version: &'static str,
+    /// Whether any last-used splice settings are remembered.
+    remembers: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -133,6 +163,10 @@ struct RenderArgs {
     custom_backing_path: Option<String>,
     ai_model: Option<String>,
     ai_gpu: Option<bool>,
+    /// The line-up as shown in the window, only for remembering it.
+    match_start: Option<f64>,
+    match_end: Option<f64>,
+    match_confidence: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -167,6 +201,7 @@ fn status_of(state: &AppState) -> Status {
         portable: state.portable,
         windows: cfg!(windows),
         version: env!("CARGO_PKG_VERSION"),
+        remembers: !s.remembered.last.is_empty() || !s.remembered.packs.is_empty(),
     }
 }
 
@@ -181,6 +216,64 @@ fn load_session(state: &AppState, id: &str) -> Result<game::Session, String> {
         return Err("That recording no longer exists.".into());
     }
     Ok(game::load_session(&root, &dir))
+}
+
+/// Remembers the settings of a render that is starting: the choices become the defaults
+/// next time, the files and line-up are kept for this scene's pack, and the folder the video
+/// is saved in becomes the output folder.
+fn remember_render(state: &AppState, args: &RenderArgs, pack_rel: &str, root: &Path) {
+    let mut st = state.settings.lock().unwrap();
+    if args.backing.is_ai() {
+        st.ai_model = args.ai_model.clone();
+        st.ai_gpu = args.ai_gpu;
+    }
+    st.remembered.last = remember::LastSplice {
+        source_kind: enum_name(&args.source_kind),
+        preset: enum_name(&args.preset),
+        backing: enum_name(&args.backing),
+        max_height: Some(args.max_height.unwrap_or(0)),
+        hw_encoder: Some(args.hw_encoder.clone().unwrap_or_default()),
+        dub_gain_db: args.dub_gain_db,
+        backing_gain_db: args.backing_gain_db,
+        duck_db: args.duck_db,
+    };
+
+    let mut mem = st
+        .remembered
+        .packs
+        .get(pack_rel)
+        .cloned()
+        .unwrap_or_default();
+    mem.source_kind = enum_name(&args.source_kind);
+    if args.source_kind != render::SourceKind::PackVideo {
+        if let Some(src) = args.source_path.as_ref().filter(|p| !p.is_empty()) {
+            mem.source_stamp = remember::FileStamp::of(Path::new(src));
+            mem.source_path = Some(src.clone());
+            mem.alignment = match (args.offset, args.match_start, args.match_end) {
+                (Some(offset), Some(start), Some(end)) => Some(remember::SavedMatch {
+                    offset,
+                    ratio: args.ratio.unwrap_or(1.0),
+                    start,
+                    end,
+                    confidence: args.match_confidence.unwrap_or(1.0),
+                }),
+                _ => None,
+            };
+        }
+    }
+    if args.backing == render::BackingChoice::Custom {
+        if let Some(p) = args.custom_backing_path.as_ref().filter(|p| !p.is_empty()) {
+            mem.custom_backing_path = Some(p.clone());
+        }
+    }
+    st.remembered
+        .remember_pack(pack_rel, mem, remember::now_secs());
+
+    if let Some(dir) = Path::new(&args.output_path).parent() {
+        if !dir.as_os_str().is_empty() && !game::is_inside(dir, root) {
+            st.output_dir = Some(dir.to_string_lossy().into_owned());
+        }
+    }
 }
 
 fn sanitize(name: &str) -> String {
@@ -349,7 +442,9 @@ async fn find_scene(
         return Err("This recording's voice pack has no dub_video.".into());
     }
     let cancel = state.cancel.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let pack_rel = session.pack_rel.clone();
+    let source_for_memory = source_path.clone();
+    let found = tauri::async_runtime::spawn_blocking(move || {
         let video_duration = pack
             .video
             .as_ref()
@@ -382,7 +477,30 @@ async fn find_scene(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // Keep the line-up for this scene, so it isn't searched for again after a restart.
+    {
+        let mut st = state.settings.lock().unwrap();
+        let mut mem = st
+            .remembered
+            .packs
+            .get(&pack_rel)
+            .cloned()
+            .unwrap_or_default();
+        mem.source_stamp = remember::FileStamp::of(Path::new(&source_for_memory));
+        mem.source_path = Some(source_for_memory);
+        mem.alignment = Some(remember::SavedMatch {
+            offset: found.offset,
+            ratio: found.ratio,
+            start: found.start,
+            end: found.end,
+            confidence: f64::from(found.confidence),
+        });
+        st.remembered
+            .remember_pack(&pack_rel, mem, remember::now_secs());
+    }
+    state.save();
+    Ok(found)
 }
 
 #[tauri::command]
@@ -405,11 +523,7 @@ async fn start_render(
         .ok_or("The voice pack has no dub_video.")?;
     let cancel = state.cancel.clone();
     let store = state.store.clone();
-    if args.backing.is_ai() {
-        let mut st = state.settings.lock().unwrap();
-        st.ai_model = args.ai_model.clone();
-        st.ai_gpu = args.ai_gpu;
-    }
+    remember_render(&state, &args, &session.pack_rel, &root);
     state.save();
     let output = PathBuf::from(&args.output_path);
     if let Some(dir) = output.parent() {
@@ -648,6 +762,26 @@ fn ai_clear_cache(state: State<AppState>) -> Result<AiStatus, String> {
     Ok(ai_status_of(&state))
 }
 
+/// The choices from the last render, to start the window with.
+#[tauri::command]
+fn recall_last(state: State<AppState>) -> remember::LastSplice {
+    state.settings.lock().unwrap().remembered.last.clone()
+}
+
+/// What was last used for this pack's scene; missing files and stale line-ups are left out.
+#[tauri::command]
+fn recall_pack(state: State<AppState>, pack_rel: String) -> Option<remember::PackMemory> {
+    state.settings.lock().unwrap().remembered.pack(&pack_rel)
+}
+
+/// Forgets the remembered splice settings (the output folder and other settings stay).
+#[tauri::command]
+fn forget_remembered(state: State<AppState>) -> Status {
+    state.settings.lock().unwrap().remembered = remember::Memory::default();
+    state.save();
+    status_of(&state)
+}
+
 #[tauri::command]
 fn cancel(state: State<AppState>) {
     state.cancel.store(true, Ordering::SeqCst);
@@ -742,7 +876,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let portable = portable_marker();
+            // Portable copies keep settings beside the exe, unless that folder is read-only.
+            let portable = portable_marker() && writable(&exe_dir().join("data"));
             let dir = if portable {
                 exe_dir().join("data")
             } else {
@@ -806,7 +941,10 @@ pub fn run() {
             ai_select,
             ai_download,
             ai_remove,
-            ai_clear_cache
+            ai_clear_cache,
+            recall_last,
+            recall_pack,
+            forget_remembered
         ])
         .run(tauri::generate_context!())
         .expect("error while running Choicer Splicer");
