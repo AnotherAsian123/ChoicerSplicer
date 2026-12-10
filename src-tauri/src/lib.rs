@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
+mod packmaker;
+
 // ---------- Settings (portable-aware) ----------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -30,6 +32,9 @@ struct AppState {
     cancel: Arc<AtomicBool>,
     busy: AtomicBool,
     store: models::Store,
+    /// Pack maker: the clip being edited, and where its stems are cached.
+    pm: Mutex<Option<packmaker::PmSession>>,
+    work_root: PathBuf,
 }
 
 fn exe_dir() -> PathBuf {
@@ -306,15 +311,26 @@ async fn thumbnail(
     path: String,
     at: Option<f64>,
 ) -> Result<String, String> {
+    thumbnail_at(&state, path, at.unwrap_or(3.0), 480).await
+}
+
+async fn thumbnail_at(
+    state: &AppState,
+    path: String,
+    at: f64,
+    width: u32,
+) -> Result<String, String> {
     let ff = state.ff()?;
     tauri::async_runtime::spawn_blocking(move || {
         let out = temp_file("thumb", "jpg");
         let status = ffmpeg::command(&ff.ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y", "-ss"])
-            .arg(format!("{:.3}", at.unwrap_or(3.0)))
+            .arg(format!("{at:.3}"))
             .arg("-i")
             .arg(&path)
-            .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+            .args(["-frames:v", "1", "-vf"])
+            .arg(format!("scale={width}:-2"))
+            .args(["-q:v", "4"])
             .arg(&out)
             .stdin(std::process::Stdio::null())
             .status()
@@ -775,6 +791,12 @@ pub fn run() {
                     .map(|d| models::Store::new(d.join("ai")))
                     .unwrap_or_else(|_| models::Store::default_location())
             };
+            // Pack maker scratch space (stems, previews): next to the AI models.
+            let work_root = store
+                .root
+                .parent()
+                .map(|p| p.join("pack-work"))
+                .unwrap_or_else(|| std::env::temp_dir().join("choicer-splicer-pack-work"));
             app.manage(AppState {
                 settings: Mutex::new(settings),
                 settings_file,
@@ -783,6 +805,8 @@ pub fn run() {
                 cancel: Arc::new(AtomicBool::new(false)),
                 busy: AtomicBool::new(false),
                 store,
+                pm: Mutex::new(None),
+                work_root,
             });
             Ok(())
         })
@@ -796,6 +820,15 @@ pub fn run() {
             thumbnail,
             find_scene,
             start_render,
+            packmaker::pm_prepare,
+            packmaker::pm_read_text,
+            packmaker::pm_build_lines,
+            packmaker::pm_check_lines,
+            packmaker::pm_audio,
+            packmaker::pm_frame,
+            packmaker::pm_export,
+            packmaker::pm_save_project,
+            packmaker::pm_load_project,
             cancel,
             suggest_output,
             install_ffmpeg,
