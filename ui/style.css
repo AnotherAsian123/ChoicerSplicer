@@ -171,3 +171,56 @@ a { color: var(--accent); }
 .progress .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .2s; }
 #ai-progress-text { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12.5px; font-weight: 600; text-shadow: 0 0 6px var(--bg); }
 @media (max-width: 720px) { .ai-models { grid-template-columns: 1fr; } }
+
+/* Mode switch */
+.modes { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel-2); }
+.mode { border: none; border-radius: 999px; background: transparent; padding: 6px 14px; font-weight: 600; color: var(--muted); }
+.mode.active { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--on-accent); }
+
+/* Pack maker */
+.pm { flex: 1; display: grid; grid-template-columns: 340px 1fr; min-height: 0; }
+.pm-side { border-right: 1px solid var(--line); padding: 14px; overflow-y: auto; background: var(--panel); }
+.pm-side .card { background: var(--panel-2); padding: 14px; }
+.pm-side .row input[type="text"] { min-width: 120px; }
+.pm-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
+.pm-range label, .pm-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 0; }
+.pm-range input, .pm-range select { width: 100%; min-width: 0; }
+.pm-field { margin: 8px 0; }
+.pm-norm { align-self: end; font-size: 12.5px; }
+.pm-side select, .pm-side .pm-field input { width: 100%; }
+.pm-side .progress { margin-top: 8px; }
+.progress-text { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12.5px; font-weight: 600; text-shadow: 0 0 6px var(--bg); }
+.pm-chars { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.pm-chars li { display: flex; gap: 8px; align-items: center; }
+.pm-chars .sw { width: 14px; height: 14px; border-radius: 4px; flex: none; }
+.pm-chars .key { font: 600 11px ui-monospace, Consolas, monospace; color: var(--muted); width: 12px; }
+.pm-chars input { flex: 1; min-width: 0; padding: 4px 8px; }
+.pm-chars .count { font-size: 12px; color: var(--muted); }
+.pm-chars button { padding: 2px 8px; }
+
+.pm-editor { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.pm-work { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px 16px; gap: 8px; }
+.pm-top { display: grid; grid-template-columns: minmax(280px, 42%) 1fr; gap: 12px; height: 38%; min-height: 200px; }
+.pm-player { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.pm-player video { width: 100%; flex: 1; min-height: 0; background: #000; border-radius: 10px; object-fit: contain; }
+.pm-novideo { flex: 1; display: grid; place-items: center; text-align: center; padding: 12px; border-radius: 10px; background: var(--panel-2); color: var(--muted); font-size: 12.5px; }
+.pm-transport { display: flex; gap: 8px; align-items: center; }
+.pm-transport button { padding: 4px 10px; }
+.pm-table-wrap { overflow-y: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.pm-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.pm-table th { position: sticky; top: 0; background: var(--panel-2); text-align: left; padding: 6px 8px; font-weight: 600; }
+.pm-table td { padding: 3px 8px; border-top: 1px solid var(--line); white-space: nowrap; }
+.pm-table td.cap { width: 100%; }
+.pm-table td.cap input { width: 100%; padding: 3px 6px; border-color: transparent; background: transparent; }
+.pm-table td.cap input:focus { border-color: var(--accent); background: var(--panel-2); }
+.pm-table select { padding: 2px 6px; font-size: 12.5px; }
+.pm-table tr { cursor: pointer; }
+.pm-table tr.sel { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+.pm-table .flag { color: var(--warn); }
+.pm-toolbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.pm-toolbar button { padding: 4px 10px; }
+.pm-sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+#pm-summary { margin-left: auto; }
+.pm-timeline-wrap { flex: 1; min-height: 160px; border: 1px solid var(--line); border-radius: 10px; overflow-x: hidden; overflow-y: auto; background: var(--panel); }
+#pm-timeline { width: 100%; height: 100%; display: block; outline: none; }
+.pm-help { margin: 0; }
