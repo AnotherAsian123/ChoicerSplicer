@@ -6,7 +6,7 @@
 //!   speech segments, using how long each line should take to say.
 //! * Timestamp lists: snap each time to the nearest speech onset.
 
-use super::speech::{SpeechMap, HOP_SECS};
+use super::speech::{self, SpeechMap, HOP_SECS};
 use super::text::Cue;
 use serde::{Deserialize, Serialize};
 
@@ -45,34 +45,26 @@ const RATIOS: [f64; 7] = [
 
 /// Per-frame evidence of speech for syncing, as zero-mean prefix sums (O(1) interval scores).
 ///
-/// With Silero this is its speech probability. Without it, half comes from the speech regions
-/// and half from how far the level rises above its floor over the surrounding 0.8 s: speech
-/// comes in syllables, 3-6 a second, that stand out from the bed under them, while a music
-/// swell lifts the floor along with it. Zero mean means a cue scores nothing for landing on
-/// sound that's everywhere, such as loud music under a whole scene.
+/// How hard the level swings (see [`speech::modulation`]): syllables swing, music that's as
+/// loud as the dialogue mostly doesn't. Silero's probability is mixed in when it ran, but not
+/// relied on: it can miss lines shouted over loud music. Zero mean means a cue scores nothing
+/// for landing on sound that's everywhere.
 fn score_prefix(speech: &SpeechMap) -> Vec<f64> {
     let n = speech.db.len();
-    let mut v: Vec<f64> = if speech.prob.len() == n && n > 0 {
-        speech.prob.iter().map(|&p| p as f64).collect()
-    } else {
-        let mut flag = vec![0.0f64; n];
-        for &(a, b) in &speech.regions {
-            let lo = SpeechMap::frame(a).min(n);
-            let hi = SpeechMap::frame(b).min(n);
-            for f in &mut flag[lo..hi] {
-                *f = 1.0;
-            }
-        }
-        let w = 40;
-        (0..n)
-            .map(|i| {
-                let lo = i.saturating_sub(w);
-                let hi = (i + w + 1).min(n);
-                let floor = speech.db[lo..hi].iter().copied().fold(f32::MAX, f32::min);
-                let lift = ((speech.db[i] - floor) as f64).clamp(0.0, 15.0) / 15.0;
-                0.5 * flag[i] + 0.5 * lift
-            })
+    // Swing only counts where there's sound: the step up out of silence swings too.
+    let swing: Vec<f32> = speech::modulation(&speech.db)
+        .iter()
+        .zip(&speech.db)
+        .map(|(&m, &d)| m * ((d - speech.floor_db) / 12.0).clamp(0.0, 1.0))
+        .collect();
+    let mut v: Vec<f64> = if speech.prob.len() == n {
+        swing
+            .iter()
+            .zip(&speech.prob)
+            .map(|(&m, &p)| 0.75 * m as f64 + 0.25 * p as f64)
             .collect()
+    } else {
+        swing.iter().map(|&m| m as f64).collect()
     };
     let mean = if n > 0 {
         v.iter().sum::<f64>() / n as f64
@@ -90,6 +82,17 @@ fn score_prefix(speech: &SpeechMap) -> Vec<f64> {
     pre
 }
 
+/// How well one cue fits at clip times `a..b`. Subtitles appear as a line starts but stay up
+/// for reading, so the start is what pins them: speech should begin right at `a` and not
+/// just before it. The cue's whole length counts a little too.
+fn cue_score(pre: &[f64], a: f64, b: f64) -> f64 {
+    const EDGE: f64 = 0.5;
+    // Subtitles usually come up a few frames before the voice.
+    let a = a + SUBTITLE_LEAD;
+    interval_score(pre, a, a + EDGE.min(b - a)) - interval_score(pre, a - EDGE, a)
+        + 0.2 * interval_score(pre, a, b)
+}
+
 fn interval_score(pre: &[f64], a: f64, b: f64) -> f64 {
     let n = pre.len() - 1;
     // Outside the clip scores nothing either way.
@@ -101,6 +104,10 @@ fn interval_score(pre: &[f64], a: f64, b: f64) -> f64 {
         0.0
     }
 }
+
+/// How far ahead of the voice a subtitle typically appears (seconds). Measured on a film's
+/// own subtitle track against its centre channel: 0.15-0.2 s.
+const SUBTITLE_LEAD: f64 = 0.15;
 
 /// Subtitles made for the same cut of a film are rarely more than a second or two out, so an
 /// offset this close to zero wins unless a farther one scores clearly better.
@@ -147,7 +154,7 @@ pub fn sync_subtitles(
             let o = k as f64 * HOP_SECS;
             let mut score: f64 = near
                 .iter()
-                .map(|&(a, b)| interval_score(&pre, a + o, b + o))
+                .map(|&(a, b)| cue_score(&pre, a + o, b + o))
                 .sum();
             // Prefer the film's own frame rate unless another fits clearly better.
             if r != 1.0 {
@@ -236,16 +243,26 @@ pub fn place_subtitles(
 ) -> Vec<Placed> {
     let len = speech.duration();
     let mut out = Vec::new();
-    for c in cues {
-        let (Some(a), Some(b)) = (c.start, c.end) else {
-            continue;
-        };
-        let a = a * sync.ratio - range_start + sync.offset;
-        let b = b * sync.ratio - range_start + sync.offset;
-        if b <= 0.0 || a >= len {
-            continue;
-        }
+    let mut timed: Vec<(f64, f64, &Cue)> = cues
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c.start? * sync.ratio - range_start + sync.offset,
+                c.end? * sync.ratio - range_start + sync.offset,
+                c,
+            ))
+        })
+        .filter(|&(a, b, _)| b > 0.0 && a < len)
+        .collect();
+    timed.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    for (i, &(a, b, c)) in timed.iter().enumerate() {
+        // A line can reach a little past its cue, but not into the next cue's voice or back
+        // into the previous one's.
+        let prev_end = if i > 0 { timed[i - 1].1 } else { f64::MIN };
+        let next_start = timed.get(i + 1).map(|n| n.0).unwrap_or(f64::MAX);
         let (start, end, found) = tighten(speech, a.max(0.0), b.min(len), 0.3);
+        let start = start.max(prev_end.min(a)).min(end);
+        let end = end.min(next_start.max(b)).max(start);
         out.push(Placed {
             start,
             end,
@@ -601,7 +618,14 @@ mod tests {
         );
         let cues: Vec<Cue> = lines
             .iter()
-            .map(|&(a, b)| cue(Some(a + 8761.0 - 0.95), Some(b + 8761.0 - 0.95), "", "line"))
+            .map(|&(a, b)| {
+                cue(
+                    Some(a + 8761.0 - 0.95 - 0.15),
+                    Some(b + 8761.0 - 0.95),
+                    "",
+                    "line",
+                )
+            })
             .collect();
         let s = sync_subtitles(&cues, &speech, 8761.0, 30.0);
         assert_eq!(s.ratio, 1.0, "{s:?}");
@@ -610,14 +634,17 @@ mod tests {
 
     #[test]
     fn subtitles_found_despite_offset() {
-        // The clip starts 100 s into the film; the subtitles also run 1.3 s early.
+        // The clip starts 100 s into the film; the subtitles also run 1.3 s early (and, as
+        // usual, each comes up a few frames before its line).
         let speech = map(&[(2.0, 3.5), (5.0, 7.0), (9.0, 10.0), (12.5, 14.0)], 16.0);
         let film = |t: f64| t + 100.0 - 1.3;
+        let cue_at =
+            |a: f64, b: f64, who, text| cue(Some(film(a - 0.15)), Some(film(b)), who, text);
         let cues = vec![
-            cue(Some(film(2.0)), Some(film(3.5)), "A", "one"),
-            cue(Some(film(5.0)), Some(film(7.0)), "B", "two"),
-            cue(Some(film(9.0)), Some(film(10.0)), "A", "three"),
-            cue(Some(film(12.5)), Some(film(14.0)), "B", "four"),
+            cue_at(2.0, 3.5, "A", "one"),
+            cue_at(5.0, 7.0, "B", "two"),
+            cue_at(9.0, 10.0, "A", "three"),
+            cue_at(12.5, 14.0, "B", "four"),
         ];
         let s = sync_subtitles(&cues, &speech, 100.0, 5.0);
         assert_eq!(s.ratio, 1.0);

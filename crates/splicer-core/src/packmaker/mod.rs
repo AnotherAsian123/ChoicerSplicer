@@ -45,6 +45,15 @@ pub fn build_lines(
     settings: &lines::CutSettings,
     subtitle_offset: Option<f64>,
 ) -> (Vec<lines::PackLine>, PlaceReport) {
+    // With text to go on, speech either detector found counts (the text says where to look);
+    // without it, only the better detector's.
+    let guided;
+    let speech = if parsed.is_some() {
+        guided = speech.with_level_regions();
+        &guided
+    } else {
+        speech
+    };
     let (placed, source, sync) = match parsed {
         None => (
             place::place_speech_only(speech),

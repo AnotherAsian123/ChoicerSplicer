@@ -52,6 +52,10 @@ pub struct SpeechMap {
     /// Silero's speech probability per 10 ms frame, when it ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prob: Vec<f32>,
+    /// The level detector's regions, kept when Silero replaced them: Silero can miss lines
+    /// shouted over loud music, so text-guided placement looks at both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_regions: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +80,25 @@ impl SpeechMap {
     /// Loudness at a time (dBFS), or -120 outside the track.
     pub fn level(&self, t: f64) -> f32 {
         self.db.get(Self::frame(t)).copied().unwrap_or(-120.0)
+    }
+
+    /// A copy whose regions also include the level detector's (see `level_regions`).
+    pub fn with_level_regions(&self) -> SpeechMap {
+        let mut m = self.clone();
+        if m.level_regions.is_empty() {
+            return m;
+        }
+        let mut all: Vec<(f64, f64)> = m.regions.iter().chain(&m.level_regions).copied().collect();
+        all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for r in all {
+            match merged.last_mut() {
+                Some(last) if r.0 <= last.1 => last.1 = last.1.max(r.1),
+                _ => merged.push(r),
+            }
+        }
+        m.regions = merged;
+        m
     }
 
     /// Whether time `t` is inside a speech region.
@@ -216,6 +239,7 @@ pub fn detect_from_envelope(db: Vec<f32>, s: &VadSettings) -> SpeechMap {
         regions,
         detector: Detector::Level,
         prob: Vec::new(),
+        level_regions: Vec::new(),
     }
 }
 
@@ -246,6 +270,22 @@ fn tidy_regions(raw: Vec<(f64, f64)>, dur: f64, s: &VadSettings) -> Vec<(f64, f6
     regions
 }
 
+/// How much the level swings within ±0.15 s, 0..1 (20 dB = 1). Speech comes in syllables,
+/// so it swings hard; a held note, a choir or a rumble barely moves. This tells shouted lines
+/// from loud music when both are about as loud.
+pub fn modulation(db: &[f32]) -> Vec<f32> {
+    const W: usize = 15;
+    let n = db.len();
+    (0..n)
+        .map(|i| {
+            let s = &db[i.saturating_sub(W)..(i + W + 1).min(n)];
+            let hi = s.iter().copied().fold(f32::MIN, f32::max);
+            let lo = s.iter().copied().fold(f32::MAX, f32::min);
+            ((hi - lo) / 20.0).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
 /// Replaces the regions with ones from per-frame speech probabilities (Silero), keeping the
 /// loudness envelope for cutting. Uses Silero's own hysteresis: on at `on`, off below
 /// `on - 0.15`. Region edges are then pulled in to where the dialogue is actually audible,
@@ -274,6 +314,7 @@ pub fn apply_probabilities(
         raw.push((st as f64 * frame_secs, probs.len() as f64 * frame_secs));
     }
     let dur = map.duration().max(probs.len() as f64 * frame_secs);
+
     // Tighten each edge by up to 0.1 s (Silero tends to switch off a few frames late) to the
     // first/last 10 ms that is audibly above the noise floor.
     let quiet = map.floor_db + 6.0;
@@ -291,7 +332,8 @@ pub fn apply_probabilities(
             }
             (a2, b2)
         })
-        .collect();
+        .collect::<Vec<_>>();
+    map.level_regions = std::mem::take(&mut map.regions);
     map.regions = tidy_regions(raw, dur, s);
     map.detector = Detector::Silero;
     map.prob = (0..map.db.len())
