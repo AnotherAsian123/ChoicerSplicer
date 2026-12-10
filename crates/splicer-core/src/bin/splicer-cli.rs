@@ -10,7 +10,7 @@
 //! splicer-cli models [download ID | remove ID]
 //! splicer-cli separate <INPUT> <OUTPUT.wav> [--model ID] [--centre] [--start S] [--length S] [--cpu]
 //! splicer-cli pack <MOVIE> <OUT_DIR> [--start S] [--end S] [--text SUBS_OR_SCRIPT]
-//!                  [--dialogue centre|ai|mix] [--title T] [--height 720|1080] [--normalize]
+//!                  [--dialogue centre|ai|mix] [--title T] [--height 1080|720] [--normalize]
 //!                  [--lines-only] [--model ID] [--cpu]
 //! ```
 //!
@@ -475,7 +475,7 @@ fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "My pack".into())
         }),
-        height: num("--height").map(|h| h as u32).unwrap_or(720),
+        height: num("--height").map(|h| h as u32).unwrap_or(1080),
         normalize: args.iter().any(|a| a == "--normalize"),
     };
     let ej = media::ExportJob {
