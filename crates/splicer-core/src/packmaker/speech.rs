@@ -75,9 +75,9 @@ impl SpeechMap {
             return t;
         }
         let mut best = (f32::MAX, f64::MAX, t);
-        for i in lo..=hi {
+        for (i, &level) in self.db.iter().enumerate().take(hi + 1).skip(lo) {
             let c = (i as f64 + 0.5) * HOP_SECS;
-            let key = (self.db[i], (c - t).abs());
+            let key = (level, (c - t).abs());
             if key.0 < best.0 - 0.5 || ((key.0 - best.0).abs() <= 0.5 && key.1 < best.1) {
                 best = (key.0, key.1, c);
             }
