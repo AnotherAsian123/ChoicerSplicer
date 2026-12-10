@@ -13,5 +13,5 @@ mkdir -p "$DIST"
 cp "$work/x/silero_vad/data/silero_vad_16k_sequence.onnx" "$DIST/silero-vad-16k-sequence.onnx"
 cp "$(find "$work/x" -name LICENSE -path '*dist-info*' | head -1)" "$DIST/SILERO-LICENSE.txt"
 # The streaming model too, for checking the Rust output against it (not published).
-if [ -n "${2:-}" ]; then cp "$work/x/silero_vad/data/silero_vad.onnx" "$2"; fi
+if [ -n "${2:-}" ]; then mkdir -p "$(dirname "$2")"; cp "$work/x/silero_vad/data/silero_vad.onnx" "$2"; fi
 echo "Silero VAD $VERSION ready in $DIST"
