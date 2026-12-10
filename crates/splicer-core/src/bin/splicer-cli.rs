@@ -13,7 +13,7 @@
 //! splicer-cli pack <MOVIE> <OUT_DIR> [--start S] [--end S] [--text SUBS_OR_SCRIPT]
 //!                  [--dialogue centre|ai|mix] [--title T] [--height 1080|720] [--normalize]
 //!                  [--lines-only] [--model ID] [--cpu] [--vad silero|level]
-//!                  [--sync-offset S]
+//!                  [--sync-offset S] [--dump-speech FILE]
 //! ```
 //!
 //! The AI models live in `%LOCALAPPDATA%\ChoicerSplicer\ai` (override with `--models DIR`);
@@ -502,6 +502,33 @@ fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
         num("--sync-offset"),
     );
     eprintln!("{report:?}");
+    if let Some(path) = arg(args, "--dump-speech") {
+        // Compact enough to paste into a message: hex bytes per 10 ms frame.
+        let sp = &prepared.speech;
+        let db: String = sp
+            .db
+            .iter()
+            .map(|v| format!("{:02x}", (-v.clamp(-127.0, 0.0)).round() as u8))
+            .collect();
+        let pr: String = sp
+            .prob
+            .iter()
+            .map(|p| format!("{:02x}", (p.clamp(0.0, 1.0) * 255.0).round() as u8))
+            .collect();
+        let cues: Vec<String> = parsed
+            .iter()
+            .flat_map(|p| p.cues.iter())
+            .filter_map(|c| Some((c.start?, c.end?)))
+            .filter(|&(a, b)| b > start - 40.0 && a < end + 40.0)
+            .map(|(a, b)| format!("{:.3}-{:.3}", a - start, b - start))
+            .collect();
+        let text = format!(
+            "neg_db_hex={db}\nprob_u8_hex={pr}\ncues_clip_secs={}\n",
+            cues.join(",")
+        );
+        std::fs::write(&path, text).unwrap_or_else(|e| die(e));
+        eprintln!("speech dump written to {path}");
+    }
     for (l, key) in lines.iter().zip(packmaker::pack::line_keys(&lines)) {
         println!(
             "{key:<24} {:>8.3} {:>8.3} {:>5.2}s  {:?}  {}",

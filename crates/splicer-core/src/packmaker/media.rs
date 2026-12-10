@@ -562,10 +562,23 @@ pub fn export(
     if lines.is_empty() {
         return Err(PackError::NoLines);
     }
+    let left_out = job.lines.len() - lines.len();
     std::fs::create_dir_all(job.out_parent)?;
     let folder = pack::fresh_folder(job.out_parent, &job.options.title);
     std::fs::create_dir(&folder)?;
-    let result = export_into(ff, job, &lines, &folder, cancel, progress);
+    let mut result = export_into(ff, job, &lines, &folder, cancel, progress);
+    if let Ok(r) = &mut result {
+        if left_out > 0 {
+            r.warnings.insert(
+                0,
+                format!(
+                    "{left_out} line{} left out because {} wasn't found in the audio (marked \"not found\" in the editor).",
+                    if left_out == 1 { " was" } else { "s were" },
+                    if left_out == 1 { "it" } else { "they" }
+                ),
+            );
+        }
+    }
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&folder);
     }
