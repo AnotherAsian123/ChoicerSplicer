@@ -30,4 +30,12 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p choicer-splicer --release
+      - run: cargo build -p choicer-splicer -p splicer-core --release --bins
+      - name: Keep the test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: choicer-splicer-test-build
+          path: |
+            target/release/choicer-splicer.exe
+            target/release/splicer-cli.exe
+          retention-days: 14

@@ -13,6 +13,11 @@ pub struct FfmpegInfo {
     pub major: u32,
     pub has_libx264: bool,
     pub has_flac: bool,
+    /// Needed to make Choicer Voicer packs (Theora video, Vorbis audio).
+    pub has_libtheora: bool,
+    pub has_libvorbis: bool,
+    /// zscale (zimg) is needed to tone-map HDR sources.
+    pub has_zscale: bool,
     /// Hardware H.264 encoders the build exposes (they may still fail without a matching GPU).
     pub hw_encoders: Vec<String>,
 }
@@ -148,6 +153,16 @@ pub fn inspect(path: &Path) -> Option<FfmpegInfo> {
         .filter(|n| has(n))
         .map(|s| s.to_string())
         .collect();
+    let filters = command(path)
+        .args(["-hide_banner", "-filters"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let has_zscale = filters
+        .lines()
+        .any(|l| l.split_whitespace().nth(1) == Some("zscale"));
     let probe = path.with_file_name(exe("ffprobe"));
     Some(FfmpegInfo {
         ffmpeg: path.to_path_buf(),
@@ -156,6 +171,9 @@ pub fn inspect(path: &Path) -> Option<FfmpegInfo> {
         major,
         has_libx264: has("libx264"),
         has_flac: has("flac"),
+        has_libtheora: has("libtheora"),
+        has_libvorbis: has("libvorbis"),
+        has_zscale,
         hw_encoders,
     })
 }
@@ -170,6 +188,18 @@ pub struct MediaInfo {
     pub audio_channels: Option<u32>,
     pub audio_layout: Option<String>,
     pub has_audio: bool,
+    /// Video transfer characteristic, e.g. `smpte2084` (HDR10) or `arib-std-b67` (HLG).
+    pub color_transfer: Option<String>,
+}
+
+impl MediaInfo {
+    /// HDR video needs tone-mapping before it can become 8-bit SDR Theora.
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref(),
+            Some("smpte2084") | Some("arib-std-b67")
+        )
+    }
 }
 
 /// Probes a media file with ffprobe (falls back to parsing `ffmpeg -i` output).
@@ -180,7 +210,7 @@ pub fn probe(info: &FfmpegInfo, file: &Path) -> MediaInfo {
                 "-v",
                 "error",
                 "-show_entries",
-                "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,channels,channel_layout",
+                "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,channels,channel_layout,color_transfer",
                 "-of",
                 "default=noprint_wrappers=0",
             ])
@@ -268,6 +298,9 @@ pub fn parse_ffprobe(text: &str) -> MediaInfo {
             "channel_layout" if kind == "a" && m.audio_layout.is_none() => {
                 m.audio_layout = Some(v.into())
             }
+            "color_transfer" if kind == "v" && m.color_transfer.is_none() && v != "unknown" => {
+                m.color_transfer = Some(v.into())
+            }
             "duration" if m.duration.is_none() => m.duration = v.parse().ok(),
             _ => {}
         }
@@ -305,7 +338,7 @@ mod tests {
 
     #[test]
     fn ffprobe_parse() {
-        let t = "[STREAM]\ncodec_type=video\ncodec_name=theora\nwidth=1280\nheight=720\navg_frame_rate=24000/1001\n[/STREAM]\n[STREAM]\ncodec_type=audio\ncodec_name=vorbis\nchannels=6\nchannel_layout=5.1\n[/STREAM]\n[FORMAT]\nduration=98.5\n[/FORMAT]";
+        let t = "[STREAM]\ncodec_type=video\ncodec_name=theora\nwidth=1280\nheight=720\navg_frame_rate=24000/1001\ncolor_transfer=smpte2084\n[/STREAM]\n[STREAM]\ncodec_type=audio\ncodec_name=vorbis\nchannels=6\nchannel_layout=5.1\n[/STREAM]\n[FORMAT]\nduration=98.5\n[/FORMAT]";
         let m = parse_ffprobe(t);
         assert_eq!(m.video_codec.as_deref(), Some("theora"));
         assert_eq!(m.width, Some(1280));
@@ -313,6 +346,7 @@ mod tests {
         assert_eq!(m.audio_channels, Some(6));
         assert_eq!(m.duration, Some(98.5));
         assert!(m.has_audio);
+        assert!(m.is_hdr());
     }
 
     #[test]

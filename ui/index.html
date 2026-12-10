@@ -15,6 +15,10 @@
         <p class="tagline">Turn your Choicer Voicer dubs into one full scene</p>
       </div>
     </div>
+    <nav class="modes" role="tablist" aria-label="What do you want to do?">
+      <button id="mode-merge" class="mode active" role="tab" aria-selected="true">🎬 Merge my dubs</button>
+      <button id="mode-pack" class="mode" role="tab" aria-selected="false">✂ Make a pack</button>
+    </nav>
     <div class="top-actions">
       <button id="ffmpeg-pill" class="pill" title="ffmpeg status">ffmpeg: checking…</button>
       <button id="refresh" class="ghost" title="Rescan recordings">↻ Rescan</button>
@@ -22,7 +26,7 @@
     </div>
   </header>
 
-  <main class="layout">
+  <main id="merge-view" class="layout">
     <!-- Session list -->
     <aside class="sidebar">
       <input id="search" type="search" placeholder="Search your dubs…" autocomplete="off" />
@@ -188,6 +192,142 @@
     </section>
   </main>
 
+
+  <!-- Pack maker: movie clip -> Choicer Voicer dub pack -->
+  <main id="pack-view" class="pm hidden">
+    <aside class="pm-side">
+      <div class="card">
+        <h3><span class="step">1</span> Movie clip</h3>
+        <div class="row">
+          <input id="pm-source" type="text" readonly placeholder="Choose a movie or clip…" />
+          <button id="pm-pick-source">Browse…</button>
+        </div>
+        <p id="pm-source-info" class="muted small"></p>
+        <div class="pm-range">
+          <label>From <input id="pm-start" type="text" placeholder="0:00" /></label>
+          <label>To <input id="pm-end" type="text" placeholder="end" /></label>
+        </div>
+        <label class="pm-field">Voices come from
+          <select id="pm-dialogue">
+            <option value="centre">Centre channel (5.1 / 7.1 films, best)</option>
+            <option value="ai">AI voice separation (any video)</option>
+            <option value="mix">No separation (lines keep the music)</option>
+          </select>
+        </label>
+        <p id="pm-dialogue-note" class="muted small"></p>
+        <p id="pm-vad-note" class="muted small"></p>
+        <div class="row">
+          <button id="pm-prepare" class="secondary">Prepare clip</button>
+          <button id="pm-open" class="ghost" title="Open a saved pack project">📂 Open project…</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span class="step">2</span> Who says what <span class="muted small">(optional)</span></h3>
+        <p class="muted small">Subtitles (.srt, .vtt, .ass), a script with <b>NAME: line</b>, or a list of start times. A script names the characters for you.</p>
+        <div class="row">
+          <input id="pm-text" type="text" readonly placeholder="No script: lines from speech only" />
+          <button id="pm-pick-text">Browse…</button>
+          <button id="pm-clear-text" class="ghost hidden" title="Use speech only">✕</button>
+        </div>
+        <p id="pm-text-info" class="muted small"></p>
+        <button id="pm-build" class="secondary" disabled>Split into lines</button>
+        <p id="pm-build-info" class="muted small"></p>
+        <div id="pm-sync" class="pm-sync hidden">
+          <label>Subtitle timing <input id="pm-sync-offset" type="number" step="0.05" title="Seconds added to every subtitle. Raise it if lines start too early, lower it if they start too late." /> s</label>
+          <button id="pm-sync-early" class="ghost" title="Lines 0.1 s earlier">−0.1</button>
+          <button id="pm-sync-late" class="ghost" title="Lines 0.1 s later">+0.1</button>
+          <button id="pm-sync-auto" class="ghost" title="Line the subtitles up automatically again">Auto</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3><span class="step">3</span> Characters</h3>
+        <ul id="pm-chars" class="pm-chars"></ul>
+        <div class="row">
+          <input id="pm-new-char" type="text" placeholder="Add a character…" />
+          <button id="pm-add-char">Add</button>
+        </div>
+        <p class="muted small">Keys 1 to 9 give the selected line to that character.</p>
+      </div>
+
+      <div class="card">
+        <h3><span class="step">4</span> Export</h3>
+        <label class="pm-field">Pack name <input id="pm-title" type="text" placeholder="e.g. Kung Fu Panda - Shifu vs Tai Lung" /></label>
+        <div class="pm-range">
+          <label>Video
+            <select id="pm-height">
+              <option value="1080" selected>1080p (recommended)</option>
+              <option value="720">720p (smaller)</option>
+            </select>
+          </label>
+          <label class="check pm-norm"><input id="pm-normalize" type="checkbox" /> Make lines louder (better scoring)</label>
+        </div>
+        <div class="row">
+          <button id="pm-export" class="primary" disabled>Export pack…</button>
+          <button id="pm-install" class="secondary" disabled title="Creates a new pack folder in the game. Never overwrites a pack.">Install into game</button>
+        </div>
+        <div class="row">
+          <button id="pm-save" class="ghost" disabled>💾 Save project…</button>
+        </div>
+        <div id="pm-progress" class="progress hidden"><div id="pm-progress-bar" class="bar"></div><span id="pm-progress-text" class="progress-text"></span></div>
+        <button id="pm-cancel" class="ghost hidden">Cancel</button>
+        <div id="pm-done" class="done hidden">
+          <p id="pm-done-text"></p>
+          <ul id="pm-done-warnings" class="warnings"></ul>
+          <button id="pm-reveal" class="ghost">📁 Show in folder</button>
+        </div>
+        <p id="pm-error" class="error hidden"></p>
+        <ul id="pm-warnings" class="warnings"></ul>
+      </div>
+    </aside>
+
+    <section class="pm-editor">
+      <div id="pm-empty" class="placeholder">
+        <div>
+          <p><b>Turn a movie scene into a Choicer Voicer dub pack.</b></p>
+          <p class="muted">Choose a clip and press <b>Prepare clip</b>. Every line then appears here as a block you can drag, split, merge or give to another character.</p>
+        </div>
+      </div>
+      <div id="pm-work" class="pm-work hidden">
+        <div class="pm-top">
+          <div class="pm-player">
+            <video id="pm-video" preload="auto"></video>
+            <div id="pm-novideo" class="pm-novideo hidden">No video preview (your ffmpeg has no H.264 encoder). Audio still plays.</div>
+            <div class="pm-transport">
+              <button id="pm-play" title="Play or pause (Space)">▶</button>
+              <button id="pm-play-line" title="Hear the selected line alone (L)">🔊 Line alone</button>
+              <span id="pm-time" class="muted small">0:00.000</span>
+            </div>
+          </div>
+          <div class="pm-table-wrap">
+            <table class="pm-table">
+              <thead><tr><th>#</th><th>Character</th><th>Start</th><th>Length</th><th>Caption</th><th></th></tr></thead>
+              <tbody id="pm-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="pm-toolbar">
+          <button id="pm-split" title="Split at the playhead (S)">✂ Split</button>
+          <button id="pm-merge" title="Merge with the next line (M)">⇥ Merge</button>
+          <button id="pm-delete" title="Delete the line (Delete)">🗑 Delete</button>
+          <button id="pm-next-flag" title="Next line that needs a look (N)">⚑ Next to check</button>
+          <span class="pm-sep"></span>
+          <button id="pm-undo" title="Undo (Ctrl+Z)">↶</button>
+          <button id="pm-redo" title="Redo (Ctrl+Y)">↷</button>
+          <span class="pm-sep"></span>
+          <button id="pm-zoom-out" title="Zoom out (Ctrl+wheel)">−</button>
+          <button id="pm-zoom-in" title="Zoom in (Ctrl+wheel)">+</button>
+          <span id="pm-summary" class="muted small"></span>
+        </div>
+        <div class="pm-timeline-wrap">
+          <canvas id="pm-timeline" tabindex="0" aria-label="Timeline: one lane per character"></canvas>
+        </div>
+        <p class="muted small pm-help">Drag a block's edges to trim (they snap to quiet points; hold Alt to stop snapping), drag the block to move it or give it to another lane, drag across empty space to add a line. Space plays, S splits, M merges, 1 to 9 sets the character, N jumps to the next line to check.</p>
+      </div>
+    </section>
+  </main>
+
   <!-- ffmpeg setup -->
   <dialog id="ffmpeg-dialog">
     <h2>Set up ffmpeg</h2>
@@ -223,5 +363,6 @@
 
   <div id="toast" class="toast hidden"></div>
   <script src="main.js"></script>
+  <script src="packmaker.js"></script>
 </body>
 </html>

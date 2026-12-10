@@ -5,6 +5,7 @@ pub mod align;
 pub mod ffmpeg;
 pub mod game;
 pub mod models;
+pub mod packmaker;
 pub mod render;
 pub mod run;
 pub mod separate;

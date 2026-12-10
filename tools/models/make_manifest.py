@@ -2,6 +2,7 @@
 import hashlib, json, os, sys
 
 d = sys.argv[1]
+MODELS = ["tiger-dnr-dialog.onnx", "bandit-v2-speech.onnx", "silero-vad-16k-sequence.onnx"]
 
 
 def entry(name):
@@ -15,7 +16,7 @@ def entry(name):
 
 print(json.dumps({
     "version": 1,
-    "models": [entry("tiger-dnr-dialog.onnx"), entry("bandit-v2-speech.onnx")],
+    "models": [entry(m) for m in MODELS if os.path.exists(os.path.join(d, m))],
     # The library the app loads comes first.
     "runtime": {"windows-x86_64": [entry("onnxruntime.dll"), entry("onnxruntime_providers_shared.dll"), entry("DirectML.dll")]},
 }, indent=2))

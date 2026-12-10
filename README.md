@@ -35,6 +35,14 @@ The Choicer Voicer saves each dubbed line as its own WAV file and never saves a 
 
     The app downloads the model you pick, plus the ONNX Runtime library it runs on (about 37 MB, once), from this project's [`models-v1` release](https://github.com/AnotherAsian123/ChoicerSplicer/releases/tag/models-v1) and checks every file's SHA-256. It uses your graphics card through DirectML when it can and falls back to the processor. The first render of a scene takes a few minutes on a processor; the result is kept, so re-rendering is instant. See [`tools/models`](tools/models) for how the models are converted.
   - **Your own background file.** Make a voices-removed version of the scene once (for example with [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui)) and choose it under *More options → Background audio*. It can be cut from the scene, the pack video or the whole film: Choicer Splicer lines it up with the scene automatically.
+- **Make your own dub packs** (*Make a pack* tab): turn a scene from any film into a pack the game can play.
+  1. Choose the film and the time range. A 4K HDR remux becomes a 1080p (or smaller 720p) Theora `dub_video.ogv`, tone-mapped to normal colour, at a constant frame rate.
+  2. The voices come from the **centre channel** of a 5.1/7.1 film (best), or from the **AI voice model** for stereo sources. Everything else becomes `_backing_track.ogg`.
+  3. Optionally add **subtitles** (`.srt`, `.vtt`, `.ass`), a **script** (`SHIFU: line` or screenplay layout) or a list of start times. Subtitles are lined up with the speech automatically (offset and frame-rate fixes); a script is matched to the speech in order and names the characters for you. Without either, every stretch of speech becomes a line and you give each one a character.
+     Speech is found with a built-in level detector, or with the optional [Silero](https://github.com/snakers4/silero-vad) speech detector (MIT, about 1 MB, one click to download), which ignores music, effects and other noise that isn't a voice.
+  4. Lines are cut to the game's 6-second guideline at real pauses, padded slightly and trimmed at quiet points.
+  5. Fix anything in the **editor**: one lane per character, drag edges (they snap to quiet points), drag blocks between characters, split (`S`), merge (`M`), keys `1`–`9` to set the character, `N` for the next line that needs a look, full undo. Save the project and come back later.
+  6. **Export** to any folder, or **Install into game**, which always creates a new pack folder and never overwrites one.
 - **Lightweight**: a single small exe built with [Tauri 2](https://tauri.app). Video is never loaded into memory, and scene finding reads only the audio.
 - **Portable**: unzip and run. No installer needed.
 
@@ -81,6 +89,12 @@ splicer-cli sessions
 splicer-cli find   "<session folder>" "D:\Films\Movie.mkv" --hint 4300
 splicer-cli render "<session folder>" out.mp4 --preset youtube --film "D:\Films\Movie.mkv"
 ```
+
+```powershell
+splicer-cli pack "D:\Films\Movie.mkv" "D:\Packs" --start 4300 --end 4410 --text Movie.srt --title "My scene"
+```
+
+`pack` uses Silero for speech when it's downloaded (`splicer-cli models download silero-vad`; `--vad level` turns it off). `splicer-cli vad FILE` prints the speech it finds in any audio or video. `pack` also takes `--dialogue centre|ai|mix`, `--height 1080|720` (default 1080), `--normalize` (louder lines) and `--lines-only` (print the lines without writing anything).
 
 `render` also takes `--backing auto|pack|nocentre|source|custom|ai|aicentre|none` (`none` gives your voices alone), `--background FILE` (your own voices-removed background, lined up automatically), `--duck DB` (how far the background dips under each line, default 10, `0` to turn it off), `--max-height 1080` and `--hw h264_nvenc|h264_qsv|h264_amf`. With `ai`/`aicentre`, `--model tiger-dnr|bandit-v2` picks the model and `--cpu` skips the graphics card. `splicer-cli models download tiger-dnr` fetches a model, and `splicer-cli separate IN OUT.wav [--centre]` writes a voices-removed WAV on its own.
 
