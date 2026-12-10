@@ -252,7 +252,11 @@ pub fn place_subtitles(
                 c,
             ))
         })
-        .filter(|&(a, b, _)| b > 0.0 && a < len)
+        // Mostly outside the clip: a line cut off by the range, not one to dub.
+        .filter(|&(a, b, _)| {
+            let inside = b.min(len) - a.max(0.0);
+            inside >= 0.3 && inside >= 0.5 * (b - a)
+        })
         .collect();
     timed.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
     for (i, &(a, b, c)) in timed.iter().enumerate() {
