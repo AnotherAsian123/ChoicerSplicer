@@ -3,9 +3,10 @@
 
 use super::lines::PackLine;
 use super::pack;
+use super::silero;
 use super::speech::{self, SpeechMap, VadSettings};
 use crate::ffmpeg::{command, FfmpegInfo, MediaInfo};
-use crate::models::{ModelInfo, Store};
+use crate::models::{self, ModelInfo, Store};
 use crate::render::{no_centre_pan, parse_progress_line};
 use crate::separate::{self, SepError, Separator};
 use serde::{Deserialize, Serialize};
@@ -309,6 +310,8 @@ pub struct PrepareJob<'a> {
     pub ai: Option<(&'a Store, &'a ModelInfo, bool)>,
     pub work_dir: &'a Path,
     pub make_preview: bool,
+    /// Find speech with Silero VAD from this store, if it's downloaded there.
+    pub vad: Option<&'a Store>,
 }
 
 /// Cuts the range out of the source, splits dialogue from backing, finds the speech and
@@ -421,8 +424,29 @@ pub fn prepare(
         None,
         None,
     )?;
-    let speech = speech::detect(&ana, 16_000, &VadSettings::default());
+    let settings = VadSettings::default();
+    let mut speech = speech::detect(&ana, 16_000, &settings);
     let peaks = speech::peaks(&ana, 160);
+    drop(ana);
+    if let Some(store) = job.vad.filter(|s| s.ready(models::VAD_MODEL)) {
+        let found = (|| -> Result<Vec<f32>, PackError> {
+            let raw = separate::decode(ff, &dialogue_wav, silero::RATE, "anull", 1, None, None)?;
+            let mut vad = silero::Vad::load(store, &models::vad_model())?;
+            vad.probabilities(&raw, cancel).map_err(|e| match e {
+                SepError::Cancelled => PackError::Cancelled,
+                e => e.into(),
+            })
+        })();
+        match found {
+            Ok(p) => {
+                speech::apply_probabilities(&mut speech, &p, silero::FRAME_SECS, 0.5, &settings)
+            }
+            Err(PackError::Cancelled) => return Err(PackError::Cancelled),
+            Err(e) => warnings.push(format!(
+                "The Silero speech detector didn't run ({e}), so the built-in one was used."
+            )),
+        }
+    }
     let mut preview = None;
     if job.make_preview {
         let out = job.work_dir.join("preview.mp4");

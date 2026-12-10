@@ -94,6 +94,8 @@ jobs:
             ./target/release/splicer-cli separate work/tiger/test/test_mixture_466.wav "work/bg-$m.wav" --model $m --models work/store --cpu
           done
           python tools/models/check_separation.py work/tiger work/tiger-dnr.safetensors work/tiger/test/test_mixture_466.wav work/bg-tiger-dnr.wav work/bg-bandit-v2.wav
+      - name: Silero speech detector (MIT; see silero.yml for its checks)
+        run: tools/models/fetch_silero.sh dist
       - name: Manifest
         run: python tools/models/make_manifest.py dist > dist/models.json && cat dist/models.json
       - uses: actions/upload-artifact@v4
@@ -113,6 +115,7 @@ jobs:
           | --- | --- | --- |
           | `tiger-dnr-dialog.onnx` | Dialogue branch of [TIGER-DnR](https://huggingface.co/JusperLee/TIGER-DnR) (Xu, Li, Chen and Hu, Tsinghua University), converted to ONNX | Apache-2.0 |
           | `bandit-v2-speech.onnx` | Speech branch of the multilingual [Bandit v2](https://github.com/kwatcharasupat/bandit-v2) model (Watcharasupat, Wu and Orife), converted to ONNX | CC BY-SA 4.0 |
+          | `silero-vad-16k-sequence.onnx` | [Silero VAD](https://github.com/snakers4/silero-vad) 6.3 (Silero Team), the pack maker's optional speech detector | MIT |
           | `onnxruntime.dll`, `onnxruntime_providers_shared.dll` | [ONNX Runtime](https://github.com/microsoft/onnxruntime) with DirectML, Windows x64 | MIT |
           | `DirectML.dll` | [DirectML](https://github.com/microsoft/DirectML) runtime for graphics-card acceleration | Microsoft DirectML licence |
 

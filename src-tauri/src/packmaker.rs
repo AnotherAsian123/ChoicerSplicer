@@ -134,7 +134,12 @@ pub async fn pm_prepare(
     let cached: Option<media::Prepared> = std::fs::read(work.join("prepared.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<media::Prepared>(&b).ok())
-        .filter(|p| p.dialogue_wav.is_file());
+        .filter(|p| p.dialogue_wav.is_file())
+        // Find the speech again once the Silero detector has been downloaded.
+        .filter(|p| {
+            p.speech.detector != splicer_core::packmaker::speech::Detector::Level
+                || !state.store.ready(splicer_core::models::VAD_MODEL)
+        });
     let prepared = match cached {
         Some(p) => p,
         None => {
@@ -170,6 +175,7 @@ pub async fn pm_prepare(
                     ai: model.as_ref().map(|m| (&store, m, gpu)),
                     work_dir: &work2,
                     make_preview: preview,
+                    vad: Some(&store),
                 };
                 media::prepare(&ff, &job, &cancel, &mut |stage, f| {
                     let _ = app2.emit(

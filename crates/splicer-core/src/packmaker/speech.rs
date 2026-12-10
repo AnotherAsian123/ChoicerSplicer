@@ -46,6 +46,19 @@ pub struct SpeechMap {
     pub floor_db: f32,
     /// Speech regions in seconds, sorted, non-overlapping.
     pub regions: Vec<(f64, f64)>,
+    /// What found the regions.
+    #[serde(default)]
+    pub detector: Detector,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Detector {
+    /// The built-in level detector.
+    #[default]
+    Level,
+    /// Silero VAD.
+    Silero,
 }
 
 impl SpeechMap {
@@ -192,7 +205,18 @@ pub fn detect_from_envelope(db: Vec<f32>, s: &VadSettings) -> SpeechMap {
     if let Some(st) = active {
         raw.push((st as f64 * HOP_SECS, sm.len() as f64 * HOP_SECS));
     }
-    // Bridge short gaps, drop blips, pad.
+    let regions = tidy_regions(raw, db.len() as f64 * HOP_SECS, s);
+    SpeechMap {
+        db,
+        threshold_db: on,
+        floor_db: floor,
+        regions,
+        detector: Detector::Level,
+    }
+}
+
+/// Bridges short gaps, drops blips and pads raw regions.
+fn tidy_regions(raw: Vec<(f64, f64)>, dur: f64, s: &VadSettings) -> Vec<(f64, f64)> {
     let mut merged: Vec<(f64, f64)> = Vec::new();
     for r in raw {
         match merged.last_mut() {
@@ -200,7 +224,6 @@ pub fn detect_from_envelope(db: Vec<f32>, s: &VadSettings) -> SpeechMap {
             _ => merged.push(r),
         }
     }
-    let dur = db.len() as f64 * HOP_SECS;
     let mut regions: Vec<(f64, f64)> = merged
         .into_iter()
         .filter(|(a, b)| b - a >= s.min_speech)
@@ -216,12 +239,57 @@ pub fn detect_from_envelope(db: Vec<f32>, s: &VadSettings) -> SpeechMap {
             i += 1;
         }
     }
-    SpeechMap {
-        db,
-        threshold_db: on,
-        floor_db: floor,
-        regions,
+    regions
+}
+
+/// Replaces the regions with ones from per-frame speech probabilities (Silero), keeping the
+/// loudness envelope for cutting. Uses Silero's own hysteresis: on at `on`, off below
+/// `on - 0.15`. Region edges are then pulled in to where the dialogue is actually audible,
+/// since a 32 ms frame is coarser than the 10 ms envelope.
+pub fn apply_probabilities(
+    map: &mut SpeechMap,
+    probs: &[f32],
+    frame_secs: f64,
+    on: f32,
+    s: &VadSettings,
+) {
+    let off = (on - 0.15).max(0.01);
+    let mut raw: Vec<(f64, f64)> = Vec::new();
+    let mut active: Option<usize> = None;
+    for (i, &p) in probs.iter().enumerate() {
+        match active {
+            None if p >= on => active = Some(i),
+            Some(st) if p < off => {
+                raw.push((st as f64 * frame_secs, i as f64 * frame_secs));
+                active = None;
+            }
+            _ => {}
+        }
     }
+    if let Some(st) = active {
+        raw.push((st as f64 * frame_secs, probs.len() as f64 * frame_secs));
+    }
+    let dur = map.duration().max(probs.len() as f64 * frame_secs);
+    // Tighten each edge by up to 0.1 s (Silero tends to switch off a few frames late) to the
+    // first/last 10 ms that is audibly above the noise floor.
+    let quiet = map.floor_db + 6.0;
+    let reach = 0.1;
+    let raw = raw
+        .into_iter()
+        .map(|(a, b)| {
+            let mut a2 = a;
+            while a2 < (a + reach).min(b) && map.level(a2) < quiet {
+                a2 += HOP_SECS;
+            }
+            let mut b2 = b;
+            while b2 > (b - reach).max(a2) && map.level(b2 - HOP_SECS) < quiet {
+                b2 -= HOP_SECS;
+            }
+            (a2, b2)
+        })
+        .collect();
+    map.regions = tidy_regions(raw, dur, s);
+    map.detector = Detector::Silero;
 }
 
 /// Min/max peaks per `bucket` samples, for drawing a waveform.
@@ -288,5 +356,43 @@ pub(crate) mod tests {
     fn peaks_cover_the_signal() {
         let p = peaks(&[0.1, -0.5, 0.2, 0.9], 2);
         assert_eq!(p, vec![(-0.5, 0.1), (0.0, 0.9)]);
+    }
+
+    #[test]
+    fn silero_probabilities_replace_the_regions() {
+        // Two real bursts; a loud non-speech noise at 6-7 s that the level detector takes.
+        let audio = synth(&[(1.0, 2.5), (4.0, 5.0), (6.0, 7.0)], 8.0);
+        let s = VadSettings::default();
+        let mut map = detect(&audio, 16_000, &s);
+        assert_eq!(map.regions.len(), 3);
+        let fs = 0.032;
+        let probs: Vec<f32> = (0..250)
+            .map(|i| {
+                let t = i as f64 * fs;
+                // Silero says speech for 0.95-2.6 s (a frame early/late) and 4.0-5.0 s, with a
+                // brief dip to 0.4 (above the off threshold) in the middle of the second.
+                if (0.95..2.6).contains(&t) {
+                    0.9
+                } else if (4.0..5.0).contains(&t) {
+                    if (4.4..4.5).contains(&t) {
+                        0.4
+                    } else {
+                        0.8
+                    }
+                } else {
+                    0.05
+                }
+            })
+            .collect();
+        apply_probabilities(&mut map, &probs, fs, 0.5, &s);
+        assert_eq!(map.detector, Detector::Silero);
+        assert_eq!(map.regions.len(), 2, "{:?}", map.regions);
+        let (a, b) = map.regions[0];
+        // Edges are pulled in towards the audible speech (1.0-2.5 s), then padded.
+        assert!(
+            (a - 0.95).abs() < 0.03 && (b - 2.55).abs() < 0.04,
+            "{a} {b}"
+        );
+        assert!(!map.is_speech(6.5));
     }
 }

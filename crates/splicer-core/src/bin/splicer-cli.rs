@@ -8,10 +8,11 @@
 //!                    [--backing auto|pack|nocentre|source|custom|ai|aicentre|none]
 //!                    [--model tiger-dnr|bandit-v2] [--cpu]
 //! splicer-cli models [download ID | remove ID]
+//! splicer-cli vad <INPUT> [--probs]
 //! splicer-cli separate <INPUT> <OUTPUT.wav> [--model ID] [--centre] [--start S] [--length S] [--cpu]
 //! splicer-cli pack <MOVIE> <OUT_DIR> [--start S] [--end S] [--text SUBS_OR_SCRIPT]
 //!                  [--dialogue centre|ai|mix] [--title T] [--height 1080|720] [--normalize]
-//!                  [--lines-only] [--model ID] [--cpu]
+//!                  [--lines-only] [--model ID] [--cpu] [--vad silero|level]
 //! ```
 //!
 //! The AI models live in `%LOCALAPPDATA%\ChoicerSplicer\ai` (override with `--models DIR`);
@@ -155,7 +156,7 @@ fn main() {
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "not downloaded".into())
                     );
-                    for m in st.status() {
+                    for m in st.status().into_iter().chain([st.vad_status()]) {
                         println!(
                             "{:<10} {:<26} {}",
                             m.info.id,
@@ -167,6 +168,43 @@ fn main() {
                             }
                         );
                     }
+                }
+            }
+        }
+        Some("vad") => {
+            // Speech probabilities from Silero, one per 32 ms frame (mono mix of the input).
+            use packmaker::silero;
+            let input = PathBuf::from(args.get(1).unwrap_or_else(|| die("missing INPUT")));
+            let f = ff();
+            let st = store(&args);
+            let samples = separate::decode(&f, &input, silero::RATE, "anull", 1, None, None)
+                .unwrap_or_else(|e| die(e));
+            let t = std::time::Instant::now();
+            let mut vad = silero::Vad::load(&st, &models::vad_model()).unwrap_or_else(|e| die(e));
+            let probs = vad
+                .probabilities(&samples, &AtomicBool::new(false))
+                .unwrap_or_else(|e| die(e));
+            eprintln!(
+                "{} frames in {:.2} s",
+                probs.len(),
+                t.elapsed().as_secs_f64()
+            );
+            if args.iter().any(|a| a == "--probs") {
+                for p in &probs {
+                    println!("{p:.6}");
+                }
+            } else {
+                let mut map =
+                    packmaker::speech::detect(&samples, silero::RATE, &Default::default());
+                packmaker::speech::apply_probabilities(
+                    &mut map,
+                    &probs,
+                    silero::FRAME_SECS,
+                    0.5,
+                    &Default::default(),
+                );
+                for (a, b) in &map.regions {
+                    println!("{a:.3}\t{b:.3}");
                 }
             }
         }
@@ -433,6 +471,11 @@ fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
         ai: Some((&st, &model, gpu)),
         work_dir: &work,
         make_preview: false,
+        vad: match arg(args, "--vad").as_deref() {
+            None | Some("silero") => Some(&st),
+            Some("level") => None,
+            Some(o) => die(format!("unknown --vad {o}")),
+        },
     };
     let prepared = media::prepare(f, &job, &cancel, &mut sep_progress).unwrap_or_else(|e| die(e));
     eprintln!();
@@ -440,7 +483,8 @@ fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
         eprintln!("note: {w}");
     }
     eprintln!(
-        "speech: {} regions, threshold {:.1} dBFS, floor {:.1} dBFS",
+        "speech ({:?}): {} regions, threshold {:.1} dBFS, floor {:.1} dBFS",
+        prepared.speech.detector,
         prepared.speech.regions.len(),
         prepared.speech.threshold_db,
         prepared.speech.floor_db

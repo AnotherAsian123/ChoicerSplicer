@@ -128,7 +128,27 @@ $("pm-pick-source").onclick = async () => {
   if (p) pmPickSource(p);
 };
 
+async function pmVadNote() {
+  const note = $("pm-vad-note");
+  try {
+    const ai = await invoke("ai_status");
+    const m = ai.vad;
+    note.innerHTML = "";
+    if (m && m.installed && ai.runtime_installed) {
+      note.textContent = "Speech is found with the Silero speech detector.";
+    } else if (m) {
+      note.append("Speech is found with the built-in level detector. ");
+      const b = document.createElement("button");
+      b.className = "ghost"; b.textContent = ai.runtime_installed ? `Get the Silero detector (about ${m.approx_mb} MB)` : `Get the Silero detector (about ${m.approx_mb} MB, plus the AI runtime once)`;
+      b.title = `${m.blurb}\n${m.credit}\nLicence: ${m.licence}`;
+      b.onclick = () => pmDownloadModel(m.id);
+      note.append(b);
+    }
+  } catch { note.textContent = ""; }
+}
+
 async function pmDialogueNote() {
+  pmVadNote();
   const v = $("pm-dialogue").value;
   const note = $("pm-dialogue-note");
   if (v === "centre") note.textContent = "Films mix dialogue into the centre channel, so the lines come out clean and the backing keeps everything else.";

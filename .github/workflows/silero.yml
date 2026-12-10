@@ -1,0 +1,86 @@
+name: Silero speech detector
+
+# Adds the optional Silero VAD model (MIT, ~1.2 MB) to the existing `models-v1` release that
+# the app downloads from, without rebuilding the voice-removal models.
+#
+# - Pull requests that touch the Silero code or tools: fetch the model, run it through the Rust
+#   engine, and check the output against Silero's own streaming model.
+# - Pushing a branch named release/models-v1-silero (or running this by hand with "publish"):
+#   the same, then upload the model and an updated models.json to the release.
+#
+# Source: the silero-vad 6.3 wheel on PyPI (checked against a known SHA-256).
+
+on:
+  push:
+    branches: ["release/models-v1-silero"]
+  pull_request:
+    paths:
+      - ".github/workflows/silero.yml"
+      - "tools/models/*silero*"
+      - "tools/models/make_vad_test.py"
+      - "crates/splicer-core/src/packmaker/silero.rs"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Add Silero to the models-v1 release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: models-v1
+  ORT_VERSION: 1.24.4
+
+jobs:
+  silero:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg espeak-ng
+          pip install "onnxruntime==$ORT_VERSION" numpy
+      - name: Fetch Silero VAD
+        run: tools/models/fetch_silero.sh dist work/silero-streaming.onnx
+      - name: Run it through the Rust engine
+        run: |
+          export ORT_DYLIB_PATH=$(python -c "import onnxruntime, glob, os; print(glob.glob(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi', 'libonnxruntime.so*'))[0])")
+          mkdir -p work/store/models
+          cp dist/silero-vad-16k-sequence.onnx work/store/models/
+          cargo build -p splicer-core --release --bin splicer-cli
+          spans=$(python tools/models/make_vad_test.py work/vad-test.wav)
+          ./target/release/splicer-cli vad work/vad-test.wav --models work/store --probs > work/probs.txt
+          ./target/release/splicer-cli vad work/vad-test.wav --models work/store
+          python tools/models/check_silero.py work/silero-streaming.onnx work/vad-test.wav work/probs.txt "$spans"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: silero
+          path: dist/
+          retention-days: 14
+      - name: Add to the models release
+        if: startsWith(github.ref_name, 'release/models-v1-silero') || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" -p models.json -D work --clobber
+          python tools/models/add_to_manifest.py work/models.json dist/silero-vad-16k-sequence.onnx
+          gh release upload "$RELEASE_TAG" dist/silero-vad-16k-sequence.onnx dist/SILERO-LICENSE.txt work/models.json --clobber
+          gh release view "$RELEASE_TAG" --json body -q .body > work/notes.md
+          if ! grep -q silero-vad work/notes.md; then
+            python - <<'PY'
+          notes = open("work/notes.md").read()
+          row = "| `silero-vad-16k-sequence.onnx` | [Silero VAD](https://github.com/snakers4/silero-vad) 6.3 (Silero Team), the pack maker's optional speech detector | MIT |\n"
+          anchor = "| `onnxruntime.dll`"
+          notes = notes.replace(anchor, row + anchor, 1) if anchor in notes else notes + "\n" + row
+          open("work/notes.md", "w").write(notes)
+          PY
+            gh release edit "$RELEASE_TAG" --notes-file work/notes.md
+          fi

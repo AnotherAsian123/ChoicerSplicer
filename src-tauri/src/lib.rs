@@ -143,6 +143,8 @@ struct RenderArgs {
 #[derive(Serialize)]
 struct AiStatus {
     models: Vec<models::ModelStatus>,
+    /// The optional speech detector for the pack maker.
+    vad: models::ModelStatus,
     runtime_installed: bool,
     selected: String,
     gpu: bool,
@@ -580,6 +582,7 @@ fn ai_status_of(state: &AppState) -> AiStatus {
     let s = state.settings.lock().unwrap().clone();
     AiStatus {
         models: state.store.status(),
+        vad: state.store.vad_status(),
         runtime_installed: state.store.runtime_path().is_some(),
         selected: s
             .ai_model

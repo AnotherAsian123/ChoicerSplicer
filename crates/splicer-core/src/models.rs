@@ -45,6 +45,36 @@ impl ModelInfo {
 
 pub const DEFAULT_MODEL: &str = "tiger-dnr";
 
+/// The optional speech detector for the pack maker.
+pub const VAD_MODEL: &str = "silero-vad";
+
+/// Silero VAD v6 (16 kHz "sequence" export: many 32 ms frames per call). Not a voice-removal
+/// model, so it isn't in [`catalogue`]; [`all_models`] includes it.
+pub fn vad_model() -> ModelInfo {
+    ModelInfo {
+        id: VAD_MODEL.into(),
+        name: "Silero speech detector".into(),
+        file: "silero-vad-16k-sequence.onnx".into(),
+        sample_rate: 16_000,
+        normalized: false,
+        fixed_frames: false,
+        chunk_frames: 1,
+        fade_secs: 0.0,
+        approx_mb: 2,
+        blurb: "Finds speech more reliably than the built-in level detector when the dialogue still has music or effects in it.".into(),
+        licence: "MIT".into(),
+        credit: "Silero VAD v6.3 by the Silero Team, https://github.com/snakers4/silero-vad".into(),
+        sha256: String::new(),
+    }
+}
+
+/// Every downloadable model: the voice-removal catalogue plus the speech detector.
+pub fn all_models() -> Vec<ModelInfo> {
+    let mut v = catalogue();
+    v.push(vad_model());
+    v
+}
+
 /// The built-in catalogue (TIGER-DnR first: it's the default).
 pub fn catalogue() -> Vec<ModelInfo> {
     vec![
@@ -192,6 +222,22 @@ impl Store {
         p.is_file().then_some(p)
     }
 
+    /// Whether a model and the runtime are both on disk.
+    pub fn ready(&self, id: &str) -> bool {
+        self.runtime_path().is_some()
+            && all_models()
+                .iter()
+                .any(|m| m.id == id && self.model_path(m).is_file())
+    }
+
+    pub fn vad_status(&self) -> ModelStatus {
+        let info = vad_model();
+        ModelStatus {
+            installed: self.model_path(&info).is_file(),
+            info,
+        }
+    }
+
     pub fn status(&self) -> Vec<ModelStatus> {
         catalogue()
             .into_iter()
@@ -204,7 +250,7 @@ impl Store {
 
     /// A model with its checksum filled in from the saved manifest, if any.
     pub fn model(&self, id: &str) -> Option<ModelInfo> {
-        let mut m = catalogue().into_iter().find(|m| m.id == id)?;
+        let mut m = all_models().into_iter().find(|m| m.id == id)?;
         if let Some(entry) = self.saved_manifest().and_then(|man| man.model(&m).cloned()) {
             m.sha256 = entry.sha256;
         }
@@ -217,7 +263,7 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> std::io::Result<()> {
-        if let Some(m) = catalogue().into_iter().find(|m| m.id == id) {
+        if let Some(m) = all_models().into_iter().find(|m| m.id == id) {
             let p = self.model_path(&m);
             if p.is_file() {
                 std::fs::remove_file(p)?;
@@ -253,7 +299,7 @@ impl Store {
         id: &str,
         progress: &mut dyn FnMut(&str, u64, u64) -> bool,
     ) -> Result<(), DownloadError> {
-        let info = catalogue()
+        let info = all_models()
             .into_iter()
             .find(|m| m.id == id)
             .ok_or_else(|| DownloadError::Unknown(id.into()))?;

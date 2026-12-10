@@ -10,6 +10,7 @@ pub mod lines;
 pub mod media;
 pub mod pack;
 pub mod place;
+pub mod silero;
 pub mod speech;
 pub mod text;
 
