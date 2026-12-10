@@ -185,6 +185,9 @@ a { color: var(--accent); }
 .pm-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 8px 0; }
 .pm-range label, .pm-field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; min-width: 0; }
 .pm-range input, .pm-range select { width: 100%; min-width: 0; }
+.pm-sync { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; margin: 4px 0 8px; }
+.pm-sync input { width: 5.5em; }
+.pm-sync button { padding: 2px 8px; }
 .pm-field { margin: 8px 0; }
 .pm-norm { align-self: end; font-size: 12.5px; }
 .pm-side select, .pm-side .pm-field input { width: 100%; }

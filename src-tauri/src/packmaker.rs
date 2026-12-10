@@ -264,6 +264,7 @@ pub struct BuiltLines {
 pub fn pm_build_lines(
     state: State<AppState>,
     parsed: Option<text::ParsedText>,
+    offset: Option<f64>,
 ) -> Result<BuiltLines, String> {
     let guard = state.pm.lock().unwrap();
     let s = guard.as_ref().ok_or("Prepare a clip first.")?;
@@ -272,6 +273,7 @@ pub fn pm_build_lines(
         &s.prepared.speech,
         s.start,
         &lines::CutSettings::default(),
+        offset,
     );
     Ok(BuiltLines { lines, report })
 }

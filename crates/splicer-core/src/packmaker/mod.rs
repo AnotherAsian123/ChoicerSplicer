@@ -43,6 +43,7 @@ pub fn build_lines(
     speech: &speech::SpeechMap,
     range_start: f64,
     settings: &lines::CutSettings,
+    subtitle_offset: Option<f64>,
 ) -> (Vec<lines::PackLine>, PlaceReport) {
     let (placed, source, sync) = match parsed {
         None => (
@@ -52,7 +53,11 @@ pub fn build_lines(
         ),
         Some(p) => match p.kind {
             text::TextKind::Subtitles => {
-                let s = place::sync_subtitles(&p.cues, speech, range_start, 30.0);
+                // The user's own offset (the auto sync can be fooled by a quiet scene).
+                let s = match subtitle_offset {
+                    Some(o) => place::fixed_sync(&p.cues, speech, range_start, o, 1.0),
+                    None => place::sync_subtitles(&p.cues, speech, range_start, 30.0),
+                };
                 (
                     place::place_subtitles(&p.cues, speech, range_start, &s),
                     LineSource::Subtitles,
@@ -125,6 +130,7 @@ mod tests {
             &speech,
             600.0,
             &lines::CutSettings::default(),
+            None,
         );
         assert_eq!(report.source, LineSource::Subtitles);
         assert!(
@@ -142,9 +148,9 @@ mod tests {
             keys,
             vec!["01_Shifu", "02_Tai Lung", "03_Tai Lung", "04_Shifu"]
         );
-        let meta = pack::line_metadata(&lines[3]);
+        let meta = pack::line_metadata(&lines[3], None);
         assert!(meta.contains("dub_characters=[\"Shifu\"]"));
-        assert!(meta.contains("caption=\"Enough.\""));
+        assert!(meta.contains("caption=\"\u{201C}Enough.\u{201D}\""));
     }
 
     #[test]
@@ -154,7 +160,7 @@ mod tests {
             16_000,
             &VadSettings::default(),
         );
-        let (lines, report) = build_lines(None, &speech, 0.0, &lines::CutSettings::default());
+        let (lines, report) = build_lines(None, &speech, 0.0, &lines::CutSettings::default(), None);
         assert_eq!(report.source, LineSource::SpeechOnly);
         assert_eq!(lines.len(), 2);
         assert!(lines

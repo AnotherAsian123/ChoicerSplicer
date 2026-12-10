@@ -236,10 +236,10 @@ $("pm-build").onclick = async () => {
   if (PM.lines.length && !(await dialog.ask("This replaces your current lines and edits.", { title: "Split into lines again?", okLabel: "Replace", cancelLabel: "Keep mine" }))) return;
   pmBuild();
 };
-async function pmBuild() {
+async function pmBuild(offset) {
   try {
     const before = PM.lines.length ? pmSnapshot() : undefined;
-    const res = await invoke("pm_build_lines", { parsed: PM.parsed });
+    const res = await invoke("pm_build_lines", { parsed: PM.parsed, offset: offset ?? null });
     PM.lines = res.lines.map(pmKey);
     const names = [...(PM.parsed?.speakers || [])];
     for (const l of PM.lines) if (l.speaker && !names.includes(l.speaker)) names.push(l.speaker);
@@ -252,9 +252,21 @@ async function pmBuild() {
     if (r.missing) info += ` ${r.missing} script line${r.missing > 1 ? "s" : ""} not found in this clip (marked).`;
     if (r.source === "speech_only") info += " No script, so give each line a character (keys 1 to 9).";
     $("pm-build-info").textContent = info;
+    const synced = r.source === "subtitles" && r.sync;
+    $("pm-sync").classList.toggle("hidden", !synced);
+    if (synced) $("pm-sync-offset").value = r.sync.offset.toFixed(2);
     pmCommit(before);
   } catch (e) { pmError(e); }
 }
+
+function pmSyncTo(o) {
+  if (!Number.isFinite(o)) return;
+  pmBuild(Math.round(o * 100) / 100);
+}
+$("pm-sync-offset").onchange = () => pmSyncTo(Number($("pm-sync-offset").value));
+$("pm-sync-early").onclick = () => pmSyncTo(Number($("pm-sync-offset").value) - 0.1);
+$("pm-sync-late").onclick = () => pmSyncTo(Number($("pm-sync-offset").value) + 0.1);
+$("pm-sync-auto").onclick = () => pmBuild();
 
 // ---------- step 3: characters ----------
 function pmRenderChars() {

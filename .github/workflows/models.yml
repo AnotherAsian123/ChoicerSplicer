@@ -16,7 +16,8 @@ name: Models
 
 on:
   push:
-    branches: ["release/models-v*"]
+    # Not release/models-v1-silero, which silero.yml handles.
+    branches: ["release/models-v[0-9]+"]
   pull_request:
     paths: ["tools/models/**", ".github/workflows/models.yml"]
   workflow_dispatch:

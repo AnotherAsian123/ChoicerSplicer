@@ -49,6 +49,9 @@ pub struct SpeechMap {
     /// What found the regions.
     #[serde(default)]
     pub detector: Detector,
+    /// Silero's speech probability per 10 ms frame, when it ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prob: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +215,7 @@ pub fn detect_from_envelope(db: Vec<f32>, s: &VadSettings) -> SpeechMap {
         floor_db: floor,
         regions,
         detector: Detector::Level,
+        prob: Vec::new(),
     }
 }
 
@@ -290,6 +294,15 @@ pub fn apply_probabilities(
         .collect();
     map.regions = tidy_regions(raw, dur, s);
     map.detector = Detector::Silero;
+    map.prob = (0..map.db.len())
+        .map(|i| {
+            let k = ((i as f64 + 0.5) * HOP_SECS / frame_secs) as usize;
+            probs
+                .get(k.min(probs.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0.0)
+        })
+        .collect();
 }
 
 /// Min/max peaks per `bucket` samples, for drawing a waveform.

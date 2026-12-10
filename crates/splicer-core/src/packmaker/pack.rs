@@ -85,26 +85,56 @@ pub fn godot_float(v: f64) -> String {
     }
 }
 
-/// The `<key>.txt` metadata for one line.
-pub fn line_metadata(line: &PackLine) -> String {
-    let mut s = String::from("[data]\n\n");
-    s.push_str(&format!("caption={}\n", godot_string(line.text.trim())));
-    s.push_str(&format!("dub_timestamps=[{}]\n", godot_float(line.start)));
-    match line
-        .speaker
-        .as_deref()
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-    {
-        Some(who) => s.push_str(&format!("dub_characters=[{}]\n", godot_string(who))),
-        None => s.push_str("dub_characters=[]\n"),
+/// The text in a caption, wrapped in curly quotes as the game's own packs do.
+pub fn quoted_caption(text: &str) -> String {
+    let t = text.trim();
+    let t = t
+        .trim_matches(|c| c == '"' || c == '\u{201C}' || c == '\u{201D}')
+        .trim();
+    if t.is_empty() {
+        return String::new();
     }
-    s
+    format!("\u{201C}{t}\u{201D}")
 }
 
-/// `_pack_info.ini`.
-pub fn pack_info(title: &str) -> String {
-    format!("[info]\n\ntitle={}\n", godot_string(title.trim()))
+/// The `<key>.txt` metadata for one line, laid out like the game's own packs: `[data]`, a
+/// blank line, then caption, image, dub_timestamps, dub_characters; CRLF line endings and no
+/// newline at the end.
+pub fn line_metadata(line: &PackLine, image: Option<&str>) -> String {
+    let mut rows = vec![
+        "[data]".to_string(),
+        String::new(),
+        format!("caption={}", godot_string(&quoted_caption(&line.text))),
+    ];
+    if let Some(img) = image {
+        rows.push(format!("image={}", godot_string(img)));
+    }
+    rows.push(format!("dub_timestamps=[{}]", godot_float(line.start)));
+    rows.push(
+        match line
+            .speaker
+            .as_deref()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+        {
+            Some(who) => format!("dub_characters=[{}]", godot_string(who)),
+            None => "dub_characters=[]".into(),
+        },
+    );
+    rows.join("\r\n")
+}
+
+/// `_pack_info.ini` (the game's packs use a `[data]` section here too).
+pub fn pack_info(title: &str, icon: Option<&str>) -> String {
+    let mut rows = vec![
+        "[data]".to_string(),
+        String::new(),
+        format!("title={}", godot_string(title.trim())),
+    ];
+    if let Some(i) = icon {
+        rows.push(format!("icon={}", godot_string(i)));
+    }
+    rows.join("\r\n")
 }
 
 /// A folder under `parent` named after the pack that does not exist yet:
@@ -165,12 +195,15 @@ mod tests {
     fn metadata_matches_godot_config_syntax() {
         let l = line(13.626, Some("Shifu"), "You will \"not\" leave.");
         assert_eq!(
-            line_metadata(&l),
-            "[data]\n\ncaption=\"You will \\\"not\\\" leave.\"\ndub_timestamps=[13.626]\ndub_characters=[\"Shifu\"]\n"
+            line_metadata(&l, Some("01_Shifu.png")),
+            "[data]\r\n\r\ncaption=\"\u{201C}You will \\\"not\\\" leave.\u{201D}\"\r\nimage=\"01_Shifu.png\"\r\ndub_timestamps=[13.626]\r\ndub_characters=[\"Shifu\"]"
         );
+        assert_eq!(quoted_caption("\"Enough.\""), "\u{201C}Enough.\u{201D}");
+        assert_eq!(quoted_caption("  "), "");
+        assert_eq!(pack_info("KFP", None), "[data]\r\n\r\ntitle=\"KFP\"");
         assert_eq!(godot_float(12.0), "12.0");
         assert_eq!(godot_float(0.1004), "0.1");
-        assert!(crate::game::parse_timestamps(&line_metadata(&l)) == Some(vec![13.626]));
+        assert!(crate::game::parse_timestamps(&line_metadata(&l, None)) == Some(vec![13.626]));
     }
 
     #[test]

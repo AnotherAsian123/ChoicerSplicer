@@ -43,36 +43,69 @@ const RATIOS: [f64; 7] = [
     24.0 / 25.0,
 ];
 
-/// Prefix sums of +1 (speech) / −0.5 (silence) per frame, for O(1) interval scores.
+/// Per-frame evidence of speech for syncing, as zero-mean prefix sums (O(1) interval scores).
+///
+/// With Silero this is its speech probability. Without it, half comes from the speech regions
+/// and half from how far the level rises above its floor over the surrounding 0.8 s: speech
+/// comes in syllables, 3-6 a second, that stand out from the bed under them, while a music
+/// swell lifts the floor along with it. Zero mean means a cue scores nothing for landing on
+/// sound that's everywhere, such as loud music under a whole scene.
 fn score_prefix(speech: &SpeechMap) -> Vec<f64> {
     let n = speech.db.len();
-    let mut flag = vec![-0.5f64; n];
-    for &(a, b) in &speech.regions {
-        let lo = SpeechMap::frame(a).min(n);
-        let hi = SpeechMap::frame(b).min(n);
-        for f in &mut flag[lo..hi] {
-            *f = 1.0;
+    let mut v: Vec<f64> = if speech.prob.len() == n && n > 0 {
+        speech.prob.iter().map(|&p| p as f64).collect()
+    } else {
+        let mut flag = vec![0.0f64; n];
+        for &(a, b) in &speech.regions {
+            let lo = SpeechMap::frame(a).min(n);
+            let hi = SpeechMap::frame(b).min(n);
+            for f in &mut flag[lo..hi] {
+                *f = 1.0;
+            }
         }
+        let w = 40;
+        (0..n)
+            .map(|i| {
+                let lo = i.saturating_sub(w);
+                let hi = (i + w + 1).min(n);
+                let floor = speech.db[lo..hi].iter().copied().fold(f32::MAX, f32::min);
+                let lift = ((speech.db[i] - floor) as f64).clamp(0.0, 15.0) / 15.0;
+                0.5 * flag[i] + 0.5 * lift
+            })
+            .collect()
+    };
+    let mean = if n > 0 {
+        v.iter().sum::<f64>() / n as f64
+    } else {
+        0.0
+    };
+    for x in &mut v {
+        *x -= mean;
     }
     let mut pre = Vec::with_capacity(n + 1);
     pre.push(0.0);
-    for v in flag {
-        pre.push(pre.last().unwrap() + v);
+    for x in v {
+        pre.push(pre.last().unwrap() + x);
     }
     pre
 }
 
 fn interval_score(pre: &[f64], a: f64, b: f64) -> f64 {
     let n = pre.len() - 1;
-    let fa = (a / HOP_SECS).round();
-    let fb = (b / HOP_SECS).round();
-    // Outside the clip counts as silence.
-    let lo = fa.clamp(0.0, n as f64) as usize;
-    let hi = fb.clamp(0.0, n as f64) as usize;
-    let inside = if hi > lo { pre[hi] - pre[lo] } else { 0.0 };
-    let outside = ((fb - fa) - (hi as f64 - lo as f64)).max(0.0) * -0.5;
-    inside + outside
+    // Outside the clip scores nothing either way.
+    let lo = (a / HOP_SECS).round().clamp(0.0, n as f64) as usize;
+    let hi = (b / HOP_SECS).round().clamp(0.0, n as f64) as usize;
+    if hi > lo {
+        pre[hi] - pre[lo]
+    } else {
+        0.0
+    }
 }
+
+/// Subtitles made for the same cut of a film are rarely more than a second or two out, so an
+/// offset this close to zero wins unless a farther one scores clearly better.
+const NEAR_SHIFT: f64 = 2.5;
+const NEAR_SHARE: f64 = 0.8;
 
 /// Finds the offset and ratio that best fit subtitle `cues` (film times) to `speech`, for a
 /// clip cut from the film at `range_start`. Searches ±`max_shift` seconds.
@@ -95,8 +128,11 @@ pub fn sync_subtitles(
         coverage: 0.0,
         cues_used: 0,
     };
-    let mut best_score = f64::MIN;
     let steps = (max_shift / HOP_SECS).round() as i64;
+    let near_steps = (NEAR_SHIFT / HOP_SECS).round() as i64;
+    // (score, ratio, offset) of the best fit overall and the best close to zero shift.
+    let mut far: Option<(f64, f64, f64)> = None;
+    let mut near_best: Option<(f64, f64, f64)> = None;
     for &r in &RATIOS {
         // The cues that could land in the clip for any offset in the window.
         let near: Vec<(f64, f64)> = timed
@@ -107,35 +143,65 @@ pub fn sync_subtitles(
         if near.is_empty() {
             continue;
         }
-        let scores: Vec<f64> = (-steps..=steps)
-            .map(|k| {
-                let o = k as f64 * HOP_SECS;
-                near.iter()
-                    .map(|&(a, b)| interval_score(&pre, a + o, b + o))
-                    .sum::<f64>()
-                    // Prefer the film's own frame rate when scores tie.
-                    - if r == 1.0 { 0.0 } else { 2.0 }
-            })
-            .collect();
-        let top = scores.iter().cloned().fold(f64::MIN, f64::max);
-        if top > best_score + 1e-9 {
-            // Middle of the plateau of best offsets nearest zero shift.
-            let best_k = (0..scores.len())
-                .filter(|&i| scores[i] >= top - 1e-9)
-                .min_by_key(|&i| (i as i64 - steps).abs())
-                .unwrap();
-            let (mut lo, mut hi) = (best_k, best_k);
-            while lo > 0 && scores[lo - 1] >= top - 1e-9 {
-                lo -= 1;
+        for k in -steps..=steps {
+            let o = k as f64 * HOP_SECS;
+            let mut score: f64 = near
+                .iter()
+                .map(|&(a, b)| interval_score(&pre, a + o, b + o))
+                .sum();
+            // Prefer the film's own frame rate unless another fits clearly better.
+            if r != 1.0 {
+                score = if score > 0.0 {
+                    score * 0.9
+                } else {
+                    score * 1.1
+                };
             }
-            while hi + 1 < scores.len() && scores[hi + 1] >= top - 1e-9 {
-                hi += 1;
+            let better = |cur: &Option<(f64, f64, f64)>| match cur {
+                None => true,
+                Some((s, _, off)) => {
+                    score > s + 1e-9 || ((score - s).abs() <= 1e-9 && o.abs() < off.abs())
+                }
+            };
+            if better(&far) {
+                far = Some((score, r, o));
             }
-            best_score = top;
-            best.offset = ((lo + hi) as f64 / 2.0 - steps as f64) * HOP_SECS;
-            best.ratio = r;
+            if k.abs() <= near_steps && better(&near_best) {
+                near_best = Some((score, r, o));
+            }
         }
     }
+    let pick = match (far, near_best) {
+        (Some(f), Some(n)) if n.0 > 0.0 && n.0 >= NEAR_SHARE * f.0 => Some(n),
+        (f, _) => f,
+    };
+    if let Some((_, r, o)) = pick {
+        best.ratio = r;
+        best.offset = o;
+    }
+    fixed_sync(cues, speech, range_start, best.offset, best.ratio)
+}
+
+/// A sync with a given offset and ratio (e.g. the user's own), with its coverage measured.
+pub fn fixed_sync(
+    cues: &[Cue],
+    speech: &SpeechMap,
+    range_start: f64,
+    offset: f64,
+    ratio: f64,
+) -> SubtitleSync {
+    let len = speech.duration();
+    let timed: Vec<(f64, f64)> = cues
+        .iter()
+        .filter_map(|c| Some((c.start?, c.end?)))
+        .filter(|(a, b)| b > a)
+        .collect();
+    let mut best = SubtitleSync {
+        offset,
+        ratio,
+        coverage: 0.0,
+        cues_used: 0,
+    };
     // Coverage at the chosen fit.
     let (mut on, mut total, mut used) = (0.0, 0.0, 0);
     for &(a, b) in &timed {
@@ -471,6 +537,75 @@ mod tests {
 
     fn map(spans: &[(f64, f64)], total: f64) -> SpeechMap {
         detect(&synth(spans, total), 16_000, &VadSettings::default())
+    }
+
+    /// A film centre channel in a big scene: dialogue over loud, swelling music (choir and
+    /// drums), where the music alone often beats the dialogue's level.
+    fn loud_scene(speech: &[(f64, f64)], swells: &[(f64, f64)], total: f64) -> Vec<f32> {
+        let rate = 16_000.0;
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut seed = 99u32;
+        (0..(total * rate) as usize)
+            .map(|i| {
+                let t = i as f64 / rate;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((seed >> 8) as f64 / 16_777_216.0 - 0.5) * 0.02;
+                let swell = swells
+                    .iter()
+                    .map(|&(a, b)| {
+                        if t >= a && t < b {
+                            (std::f64::consts::PI * (t - a) / (b - a)).sin()
+                        } else {
+                            0.0
+                        }
+                    })
+                    .fold(0.0, f64::max);
+                let chord =
+                    (tau * 220.0 * t).sin() + (tau * 277.2 * t).sin() + (tau * 329.6 * t).sin();
+                let music = (0.03 + 0.12 * swell) * chord / 3.0 + noise * (0.5 + swell);
+                let on = speech.iter().any(|&(a, b)| t >= a && t < b);
+                let voice = if on {
+                    let syl = 0.2 + 0.8 * (t * tau * 2.5).sin().abs();
+                    0.12 * syl * (tau * 150.0 * t).sin() * (1.0 + 0.3 * (tau * 300.0 * t).sin())
+                } else {
+                    0.0
+                };
+                (music + voice) as f32
+            })
+            .collect()
+    }
+
+    #[test]
+    fn subtitles_sync_over_loud_music() {
+        // Six lines in a 66 s clip, the subtitles 0.95 s early; music swells between and
+        // under the lines, some of them about as long as a line.
+        let lines = [
+            (9.0, 11.0),
+            (12.0, 14.5),
+            (19.0, 23.5),
+            (26.0, 30.0),
+            (38.0, 41.5),
+            (48.0, 54.0),
+        ];
+        let swells = [
+            (0.0, 6.0),
+            (15.0, 18.5),
+            (31.0, 37.0),
+            (42.0, 47.5),
+            (55.0, 66.0),
+        ];
+        let speech = detect(
+            &loud_scene(&lines, &swells, 66.0),
+            16_000,
+            &VadSettings::default(),
+        );
+        let cues: Vec<Cue> = lines
+            .iter()
+            .map(|&(a, b)| cue(Some(a + 8761.0 - 0.95), Some(b + 8761.0 - 0.95), "", "line"))
+            .collect();
+        let s = sync_subtitles(&cues, &speech, 8761.0, 30.0);
+        assert_eq!(s.ratio, 1.0, "{s:?}");
+        assert!((s.offset - 0.95).abs() < 0.25, "{s:?}");
     }
 
     #[test]

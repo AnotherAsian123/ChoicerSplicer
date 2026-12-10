@@ -233,6 +233,12 @@
         <p id="pm-text-info" class="muted small"></p>
         <button id="pm-build" class="secondary" disabled>Split into lines</button>
         <p id="pm-build-info" class="muted small"></p>
+        <div id="pm-sync" class="pm-sync hidden">
+          <label>Subtitle timing <input id="pm-sync-offset" type="number" step="0.05" title="Seconds added to every subtitle. Raise it if lines start too early, lower it if they start too late." /> s</label>
+          <button id="pm-sync-early" class="ghost" title="Lines 0.1 s earlier">−0.1</button>
+          <button id="pm-sync-late" class="ghost" title="Lines 0.1 s later">+0.1</button>
+          <button id="pm-sync-auto" class="ghost" title="Line the subtitles up automatically again">Auto</button>
+        </div>
       </div>
 
       <div class="card">

@@ -13,6 +13,7 @@
 //! splicer-cli pack <MOVIE> <OUT_DIR> [--start S] [--end S] [--text SUBS_OR_SCRIPT]
 //!                  [--dialogue centre|ai|mix] [--title T] [--height 1080|720] [--normalize]
 //!                  [--lines-only] [--model ID] [--cpu] [--vad silero|level]
+//!                  [--sync-offset S]
 //! ```
 //!
 //! The AI models live in `%LOCALAPPDATA%\ChoicerSplicer\ai` (override with `--models DIR`);
@@ -498,6 +499,7 @@ fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
         &prepared.speech,
         start,
         &lines::CutSettings::default(),
+        num("--sync-offset"),
     );
     eprintln!("{report:?}");
     for (l, key) in lines.iter().zip(packmaker::pack::line_keys(&lines)) {

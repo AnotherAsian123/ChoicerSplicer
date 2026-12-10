@@ -480,6 +480,31 @@ pub fn prepare(
 // ---------------------------------------------------------------------------------------------
 // Export
 
+/// Saves one frame of `video` at `at` seconds as a PNG through `filter`. True on success.
+fn still(ff: &FfmpegInfo, video: &Path, at: f64, filter: &str, out: &Path) -> bool {
+    let ok = command(&ff.ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+        ])
+        .arg(format!("{at:.3}"))
+        .arg("-i")
+        .arg(video)
+        .args(["-frames:v", "1", "-vf", filter, "-update", "1"])
+        .arg(out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok && out.is_file()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportOptions {
     pub title: String,
@@ -585,7 +610,6 @@ fn export_into(
         let out = folder.join(format!("{key}.ogg"));
         let args = line_clip_args(&job.prepared.dialogue_wav, line, gain, &out);
         run_ffmpeg(ff, &args, 0.0, &out, cancel, &mut |_| {})?;
-        std::fs::write(folder.join(format!("{key}.txt")), pack::line_metadata(line))?;
         if line.speaker.is_none() {
             warnings.push(format!(
                 "{key} has no character, so players can't choose to dub it."
@@ -599,10 +623,6 @@ fn export_into(
     } else {
         warnings.push("No backing track: undubbed parts of the scene will be silent.".into());
     }
-    std::fs::write(
-        folder.join("_pack_info.ini"),
-        pack::pack_info(&job.options.title),
-    )?;
     let out = folder.join("dub_video.ogv");
     let args = video_args(
         ff,
@@ -619,6 +639,48 @@ fn export_into(
     run_ffmpeg(ff, &args, job.duration, &out, cancel, &mut |f| {
         progress("Encoding the video", f)
     })?;
+    // A still of each line (shown in the game's line list) and a pack icon, taken from the
+    // finished video so they're already tone-mapped. A missing picture isn't fatal.
+    let mut pictures = 0;
+    for (i, (line, key)) in owned.iter().zip(&keys).enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PackError::Cancelled);
+        }
+        progress("Taking pictures", i as f64 / n as f64);
+        let name = format!("{key}.png");
+        let at = (line.start + line.len() * 0.4)
+            .min(job.duration - 0.05)
+            .max(0.0);
+        let image = still(
+            ff,
+            &out,
+            at,
+            "scale=-2:720:flags=lanczos",
+            &folder.join(&name),
+        )
+        .then_some(name);
+        pictures += image.is_some() as usize;
+        std::fs::write(
+            folder.join(format!("{key}.txt")),
+            pack::line_metadata(line, image.as_deref()),
+        )?;
+    }
+    if pictures < n {
+        warnings.push(format!("{} line pictures couldn't be made.", n - pictures));
+    }
+    let middle = owned[n / 2].start + owned[n / 2].len() * 0.4;
+    let icon = still(
+        ff,
+        &out,
+        middle.min(job.duration - 0.05).max(0.0),
+        "crop=ih:ih,scale=256:256:flags=lanczos",
+        &folder.join("icon.png"),
+    )
+    .then_some("icon.png");
+    std::fs::write(
+        folder.join("_pack_info.ini"),
+        pack::pack_info(&job.options.title, icon),
+    )?;
     Ok(ExportResult {
         folder: folder.to_path_buf(),
         lines: n,
