@@ -9,12 +9,15 @@
 //!                    [--model tiger-dnr|bandit-v2] [--cpu]
 //! splicer-cli models [download ID | remove ID]
 //! splicer-cli separate <INPUT> <OUTPUT.wav> [--model ID] [--centre] [--start S] [--length S] [--cpu]
+//! splicer-cli pack <MOVIE> <OUT_DIR> [--start S] [--end S] [--text SUBS_OR_SCRIPT]
+//!                  [--dialogue centre|ai|mix] [--title T] [--height 720|1080] [--normalize]
+//!                  [--lines-only] [--model ID] [--cpu]
 //! ```
 //!
 //! The AI models live in `%LOCALAPPDATA%\ChoicerSplicer\ai` (override with `--models DIR`);
 //! `ORT_DYLIB_PATH` points at an ONNX Runtime library instead of the downloaded one.
 
-use splicer_core::{align, ffmpeg, game, models, render, run, separate};
+use splicer_core::{align, ffmpeg, game, models, packmaker, render, run, separate};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -379,9 +382,120 @@ fn main() {
             .unwrap_or_else(|e| die(e));
             eprintln!("\nDone.");
         }
+        Some("pack") => pack_cmd(&args, &ff()),
         _ => {
-            eprintln!("usage: splicer-cli sessions [GAME_DIR] | find <SESSION_DIR> <FILE> | render <SESSION_DIR> <OUTPUT> [options]");
+            eprintln!("usage: splicer-cli sessions [GAME_DIR] | find <SESSION_DIR> <FILE> | render <SESSION_DIR> <OUTPUT> [options] | pack <MOVIE> <OUT_DIR> [options]");
             std::process::exit(2);
         }
     }
+}
+
+/// Movie clip -> dub pack, end to end.
+fn pack_cmd(args: &[String], f: &ffmpeg::FfmpegInfo) {
+    use packmaker::{build_lines, lines, media, text};
+    let src = PathBuf::from(
+        args.get(1)
+            .unwrap_or_else(|| die("pack needs a movie file")),
+    );
+    let out = PathBuf::from(
+        args.get(2)
+            .unwrap_or_else(|| die("pack needs an output folder")),
+    );
+    let info = ffmpeg::probe(f, &src);
+    let total = info
+        .duration
+        .unwrap_or_else(|| die("couldn't read the movie's length"));
+    let num = |k: &str| {
+        arg(args, k).map(|v| v.parse::<f64>().unwrap_or_else(|_| die(format!("bad {k}"))))
+    };
+    let start = num("--start").unwrap_or(0.0);
+    let end = num("--end").unwrap_or(total).min(total);
+    let channels = info.audio_channels.unwrap_or(2);
+    let dialogue = match arg(args, "--dialogue").as_deref() {
+        Some("centre") => media::DialogueSource::Centre,
+        Some("ai") => media::DialogueSource::Ai,
+        Some("mix") => media::DialogueSource::Mix,
+        None if channels >= 6 => media::DialogueSource::Centre,
+        None => media::DialogueSource::Ai,
+        Some(o) => die(format!("unknown --dialogue {o}")),
+    };
+    let st = store(args);
+    let model = model_of(args, &st);
+    let gpu = !args.iter().any(|a| a == "--cpu");
+    let work = std::env::temp_dir().join(format!("choicer-pack-{}", std::process::id()));
+    let cancel = AtomicBool::new(false);
+    let job = media::PrepareJob {
+        source: &src,
+        info: &info,
+        start,
+        duration: end - start,
+        dialogue,
+        ai: Some((&st, &model, gpu)),
+        work_dir: &work,
+        make_preview: false,
+    };
+    let prepared = media::prepare(f, &job, &cancel, &mut sep_progress).unwrap_or_else(|e| die(e));
+    eprintln!();
+    for w in &prepared.warnings {
+        eprintln!("note: {w}");
+    }
+    eprintln!(
+        "speech: {} regions, threshold {:.1} dBFS, floor {:.1} dBFS",
+        prepared.speech.regions.len(),
+        prepared.speech.threshold_db,
+        prepared.speech.floor_db
+    );
+    let parsed = arg(args, "--text").map(|p| {
+        let content = std::fs::read_to_string(&p).unwrap_or_else(|e| die(e));
+        text::parse_any(&p, &content)
+    });
+    let (lines, report) = build_lines(
+        parsed.as_ref(),
+        &prepared.speech,
+        start,
+        &lines::CutSettings::default(),
+    );
+    eprintln!("{report:?}");
+    for (l, key) in lines.iter().zip(packmaker::pack::line_keys(&lines)) {
+        println!(
+            "{key:<24} {:>8.3} {:>8.3} {:>5.2}s  {:?}  {}",
+            l.start,
+            l.end,
+            l.len(),
+            l.flags,
+            l.text
+        );
+    }
+    if args.iter().any(|a| a == "--lines-only") {
+        return;
+    }
+    let options = media::ExportOptions {
+        title: arg(args, "--title").unwrap_or_else(|| {
+            src.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "My pack".into())
+        }),
+        height: num("--height").map(|h| h as u32).unwrap_or(720),
+        normalize: args.iter().any(|a| a == "--normalize"),
+    };
+    let ej = media::ExportJob {
+        source: &src,
+        info: &info,
+        start,
+        duration: end - start,
+        prepared: &prepared,
+        lines: &lines,
+        out_parent: &out,
+        options: &options,
+    };
+    let res = media::export(f, &ej, &cancel, &mut |stage, p| {
+        eprint!("\r{stage}: {:>3.0}%   ", p * 100.0)
+    })
+    .unwrap_or_else(|e| die(e));
+    eprintln!();
+    for w in &res.warnings {
+        eprintln!("note: {w}");
+    }
+    println!("Wrote {} lines to {}", res.lines, res.folder.display());
+    let _ = std::fs::remove_dir_all(&work);
 }

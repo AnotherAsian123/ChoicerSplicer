@@ -735,6 +735,9 @@ mod tests {
             major,
             has_libx264: true,
             has_flac: true,
+            has_libtheora: true,
+            has_libvorbis: true,
+            has_zscale: true,
             hw_encoders: vec![],
         }
     }
